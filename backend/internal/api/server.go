@@ -24,6 +24,8 @@ func NewServer(h *hub.Hub, st *store.Store, log *slog.Logger) http.Handler {
 	s := &Server{hub: h, store: st, log: log}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", s.handleHealth)
+	mux.HandleFunc("GET /api/workspace/stats", s.handleWorkspaceStats)
+	mux.HandleFunc("GET /api/backup", s.handleBackupExport)
 	mux.HandleFunc("GET /api/network-info", s.handleNetworkInfo)
 	mux.HandleFunc("POST /api/pair/create", s.handlePairCreate)
 	mux.HandleFunc("POST /api/pair/join", s.handlePairJoin)
@@ -43,7 +45,53 @@ func NewServer(h *hub.Hub, st *store.Store, log *slog.Logger) http.Handler {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	if s.store == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "db": "unavailable"})
+		return
+	}
+	stats, err := s.store.Stats()
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "db": "error"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":    "ok",
+		"db":        "ok",
+		"notebooks": stats.Notebooks,
+		"pages":     stats.Pages,
+		"elements":  stats.Elements,
+	})
+}
+
+func (s *Server) handleWorkspaceStats(w http.ResponseWriter, _ *http.Request) {
+	if s.store == nil {
+		writeError(w, http.StatusServiceUnavailable, "database unavailable")
+		return
+	}
+	stats, err := s.store.Stats()
+	if err != nil {
+		s.log.Error("workspace stats failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to load stats")
+		return
+	}
+	writeJSON(w, http.StatusOK, stats)
+}
+
+func (s *Server) handleBackupExport(w http.ResponseWriter, _ *http.Request) {
+	if s.store == nil {
+		writeError(w, http.StatusServiceUnavailable, "database unavailable")
+		return
+	}
+	bundle, err := s.store.ExportAll()
+	if err != nil {
+		s.log.Error("backup export failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to export backup")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Disposition", `attachment; filename="scripta-backup.json"`)
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(bundle)
 }
 
 func (s *Server) handleNetworkInfo(w http.ResponseWriter, _ *http.Request) {
@@ -189,9 +237,10 @@ func (s *Server) handleCreateNotebook(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct {
 		Title string `json:"title"`
+		Color string `json:"color"`
 	}
 	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body)
-	nb, err := s.store.CreateNotebook(strings.TrimSpace(body.Title))
+	nb, err := s.store.CreateNotebook(strings.TrimSpace(body.Title), strings.TrimSpace(body.Color))
 	if err != nil {
 		s.log.Error("create notebook failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to create notebook")
@@ -206,27 +255,49 @@ func (s *Server) handleRenameNotebook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Title string `json:"title"`
+		Title *string `json:"title"`
+		Color *string `json:"color"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	title := strings.TrimSpace(body.Title)
-	if title == "" {
-		writeError(w, http.StatusBadRequest, "title is required")
+	var titlePtr, colorPtr *string
+	if body.Title != nil {
+		trimmed := strings.TrimSpace(*body.Title)
+		if trimmed == "" {
+			writeError(w, http.StatusBadRequest, "title cannot be empty")
+			return
+		}
+		titlePtr = &trimmed
+	}
+	if body.Color != nil {
+		trimmed := strings.TrimSpace(*body.Color)
+		if trimmed != "" {
+			colorPtr = &trimmed
+		}
+	}
+	if titlePtr == nil && colorPtr == nil {
+		writeError(w, http.StatusBadRequest, "no fields to update")
 		return
 	}
-	err := s.store.RenameNotebook(r.PathValue("id"), title)
+	err := s.store.UpdateNotebookMeta(r.PathValue("id"), titlePtr, colorPtr)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "notebook not found")
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to rename notebook")
+		writeError(w, http.StatusInternalServerError, "failed to update notebook")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "title": title})
+	resp := map[string]any{"ok": true}
+	if titlePtr != nil {
+		resp["title"] = *titlePtr
+	}
+	if colorPtr != nil {
+		resp["color"] = *colorPtr
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleDeleteNotebook(w http.ResponseWriter, r *http.Request) {
@@ -252,10 +323,21 @@ func (s *Server) handleCreatePage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Title string `json:"title"`
+		Title        string            `json:"title"`
+		BgType       string            `json:"bgType"`
+		Camera       json.RawMessage   `json:"camera"`
+		Elements     []json.RawMessage `json:"elements"`
+		ThumbnailSVG string            `json:"thumbnailSvg"`
 	}
-	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body)
-	pg, err := s.store.CreatePage(r.PathValue("id"), strings.TrimSpace(body.Title))
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 32*1024*1024)).Decode(&body)
+	pg, err := s.store.CreatePageWithContent(
+		r.PathValue("id"),
+		strings.TrimSpace(body.Title),
+		strings.TrimSpace(body.BgType),
+		body.Camera,
+		body.Elements,
+		body.ThumbnailSVG,
+	)
 	if err != nil {
 		s.log.Error("create page failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to create page")
@@ -288,27 +370,55 @@ func (s *Server) handleRenamePage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Title string `json:"title"`
+		Title        *string         `json:"title"`
+		BgType       *string         `json:"bgType"`
+		Camera       json.RawMessage `json:"camera"`
+		Pinned       *bool           `json:"pinned"`
+		ThumbnailSVG *string         `json:"thumbnailSvg"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2*1024*1024)).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	title := strings.TrimSpace(body.Title)
-	if title == "" {
-		writeError(w, http.StatusBadRequest, "title is required")
-		return
+	var upd store.PageMetaUpdate
+	if body.Title != nil {
+		trimmed := strings.TrimSpace(*body.Title)
+		if trimmed == "" {
+			writeError(w, http.StatusBadRequest, "title cannot be empty")
+			return
+		}
+		upd.Title = &trimmed
 	}
-	err := s.store.RenamePage(r.PathValue("id"), title)
+	if body.BgType != nil {
+		trimmed := strings.TrimSpace(*body.BgType)
+		if trimmed != "" {
+			upd.BgType = &trimmed
+		}
+	}
+	if len(body.Camera) > 0 {
+		upd.Camera = body.Camera
+	}
+	upd.Pinned = body.Pinned
+	upd.ThumbnailSVG = body.ThumbnailSVG
+
+	err := s.store.UpdatePageMeta(r.PathValue("id"), upd)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "page not found")
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to rename page")
+		s.log.Error("update page meta failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to update page")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "title": title})
+	resp := map[string]any{"ok": true}
+	if upd.Title != nil {
+		resp["title"] = *upd.Title
+	}
+	if upd.Pinned != nil {
+		resp["pinned"] = *upd.Pinned
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleSavePage(w http.ResponseWriter, r *http.Request) {
@@ -317,16 +427,17 @@ func (s *Server) handleSavePage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Title    string            `json:"title"`
-		BgType   string            `json:"bgType"`
-		Camera   json.RawMessage   `json:"camera"`
-		Elements []json.RawMessage `json:"elements"`
+		Title        string            `json:"title"`
+		BgType       string            `json:"bgType"`
+		Camera       json.RawMessage   `json:"camera"`
+		Elements     []json.RawMessage `json:"elements"`
+		ThumbnailSVG *string           `json:"thumbnailSvg"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8*1024*1024)).Decode(&body); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32*1024*1024)).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid page payload")
 		return
 	}
-	err := s.store.SavePage(r.PathValue("id"), strings.TrimSpace(body.Title), body.BgType, body.Camera, body.Elements)
+	err := s.store.SavePage(r.PathValue("id"), strings.TrimSpace(body.Title), body.BgType, body.Camera, body.Elements, body.ThumbnailSVG)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "page not found")
 		return

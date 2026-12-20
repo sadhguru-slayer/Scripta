@@ -74,7 +74,20 @@ import { LandingPage } from './LandingPage';
 import { NotesView } from './NotesView';
 import { SettingsModal } from './SettingsModal';
 import { HelpModal } from './HelpModal';
+import { CommandPalette } from './CommandPalette';
+import { ToastHost, type ToastItem } from './ToastHost';
 import { assetUrl } from './assets';
+import {
+  clearPageDraftLocal,
+  downloadWorkspaceBackup,
+  fetchNotebooks,
+  fetchPageApi,
+  generatePageThumbnailSvg,
+  loadPageDraftLocal,
+  patchPageMetaApi,
+  savePageDraftLocal,
+  savePageFullApi,
+} from './api';
 import {
   DEFAULT_SETTINGS,
   loadSettings,
@@ -92,7 +105,6 @@ const SHAPE_FILLS: { label: string; value: string | undefined; swatch: string }[
   { label: 'Amber', value: 'rgba(251, 191, 36, 0.18)', swatch: '#d97706' },
   { label: 'Rose',  value: 'rgba(251, 113, 133, 0.18)', swatch: '#e11d48' },
 ];
-const STORAGE_KEY = 'scripta:board:v1';
 const LANDING_KEY = 'scripta:landing:v1';
 const TUTORIAL_KEY = 'scripta:tutorial:v1';
 
@@ -257,6 +269,11 @@ export default function App() {
   } | null>(null);
   const paperGrainPatternRef = useRef<CanvasPattern | null>(null);
   const saveTimerRef            = useRef<number | null>(null);
+  const saveRetryTimerRef       = useRef<number | null>(null);
+  const saveRetryCountRef       = useRef<number>(0);
+  const loadedPageIdRef         = useRef<string | null>(null);
+  const elementsDirtyRef        = useRef<boolean>(false);
+  const metaDirtyRef            = useRef<boolean>(false);
   const dirtyStaticRef          = useRef<boolean>(false);
   const dirtyActiveRef          = useRef<boolean>(false);
   const pendingAppendElsRef     = useRef<BoardElement[]>([]);
@@ -329,6 +346,15 @@ export default function App() {
   const [showTutorial,   setShowTutorial]   = useState<boolean>(() => shouldShowTutorialFromUrl());
   const [showSettings,   setShowSettings]   = useState(false);
   const [showHelp,       setShowHelp]       = useState(false);
+  const [showMoreMenu,   setShowMoreMenu]   = useState(false);
+  const [showPalette,    setShowPalette]    = useState(false);
+  const [saveStatus,     setSaveStatus]     = useState<'saved' | 'saving' | 'dirty' | 'error'>('saved');
+  const [activePageTitle, setActivePageTitle] = useState<string>('Untitled');
+  const [pageTitleDraft, setPageTitleDraft] = useState<string>('Untitled');
+  const [contentOffscreen, setContentOffscreen] = useState<boolean>(false);
+  const [toasts,         setToasts]         = useState<ToastItem[]>([]);
+  const offscreenRef = useRef<boolean>(false);
+  const toastTimerMapRef = useRef<Map<string, number>>(new Map());
 
   // Ref mirrors for event handlers
   const toolRef            = useRef(tool);
@@ -355,7 +381,7 @@ export default function App() {
   bgTypeRef.current         = bgType;
   editingElIdRef.current    = editingElId;
   settingsRef.current       = settings;
-  modalOpenRef.current      = showLanding || showTutorial || showSettings || showHelp || showQrModal;
+  modalOpenRef.current      = showLanding || showTutorial || showSettings || showHelp || showQrModal || showPalette;
 
   // ── Helpers ──────────────────────────────────────────────────────────────
 
@@ -381,41 +407,158 @@ export default function App() {
     saveSettings(next);
   }, []);
 
-  const scheduleSave = useCallback(() => {
+  const dismissToast = useCallback((id: string) => {
+    const t = toastTimerMapRef.current.get(id);
+    if (t !== undefined) {
+      window.clearTimeout(t);
+      toastTimerMapRef.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const pushToast = useCallback((toast: Omit<ToastItem, 'id'>, durationMs = 4200) => {
+    const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    setToasts((prev) => [...prev.slice(-2), { ...toast, id }]);
+    if (durationMs > 0) {
+      const timer = window.setTimeout(() => {
+        toastTimerMapRef.current.delete(id);
+        setToasts((prev) => prev.filter((item) => item.id !== id));
+      }, durationMs);
+      toastTimerMapRef.current.set(id, timer);
+    }
+    return id;
+  }, []);
+
+  const updateOffscreenFlag = useCallback(() => {
+    const els = elementsRef.current;
+    if (els.length === 0) {
+      if (offscreenRef.current) {
+        offscreenRef.current = false;
+        setContentOffscreen(false);
+      }
+      return;
+    }
+    const b = computeBoardBounds(els);
+    if (!b) return;
+    const cam = cameraRef.current;
+    const vx1 = cam.x;
+    const vy1 = cam.y;
+    const vx2 = cam.x + vpWidthRef.current / Math.max(0.05, cam.zoom);
+    const vy2 = cam.y + vpHeightRef.current / Math.max(0.05, cam.zoom);
+    const intersects = !(b.maxX < vx1 || b.minX > vx2 || b.maxY < vy1 || b.minY > vy2);
+    const nextOff = !intersects;
+    if (nextOff !== offscreenRef.current) {
+      offscreenRef.current = nextOff;
+      setContentOffscreen(nextOff);
+    }
+  }, []);
+
+  const flushSave = useCallback((keepalive = false) => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    if (saveRetryTimerRef.current !== null) {
+      window.clearTimeout(saveRetryTimerRef.current);
+      saveRetryTimerRef.current = null;
+    }
+    const pageId = activePageIdRef.current;
+    const needElements = elementsDirtyRef.current;
+    const needMeta = metaDirtyRef.current;
+    if (!needElements && !needMeta) return;
+
+    // Never overwrite a different or unloaded SQLite page!
+    if (!pageId || loadedPageIdRef.current !== pageId) {
+      if (pageId) {
+        savePageDraftLocal({
+          pageId,
+          bgType: bgTypeRef.current,
+          camera: { ...cameraRef.current },
+          elements: elementsRef.current,
+          savedAt: Date.now(),
+        });
+      }
+      return;
+    }
+
+    const bgSnap = bgTypeRef.current;
+    const camSnap = { ...cameraRef.current };
+    const elsSnap = elementsRef.current;
+
+    if (needElements) {
+      savePageDraftLocal({
+        pageId,
+        bgType: bgSnap,
+        camera: camSnap,
+        elements: elsSnap,
+        savedAt: Date.now(),
+      });
+    }
+
+    setSaveStatus('saving');
+    const thumbSvg = needElements ? generatePageThumbnailSvg(elsSnap) : undefined;
+    const promise = needElements
+      ? savePageFullApi(pageId, { bgType: bgSnap, camera: camSnap, elements: elsSnap, thumbnailSvg: thumbSvg }, keepalive)
+      : patchPageMetaApi(pageId, { bgType: bgSnap, camera: camSnap }, keepalive);
+
+    void promise
+      .then(() => {
+        if (activePageIdRef.current === pageId) {
+          elementsDirtyRef.current = false;
+          metaDirtyRef.current = false;
+          saveRetryCountRef.current = 0;
+          setSaveStatus('saved');
+        }
+        clearPageDraftLocal(pageId);
+      })
+      .catch(() => {
+        if (activePageIdRef.current === pageId) {
+          setSaveStatus('error');
+          const retryDelay = Math.min(15_000, 1500 * 2 ** saveRetryCountRef.current);
+          saveRetryCountRef.current = Math.min(4, saveRetryCountRef.current + 1);
+          if (!keepalive) {
+            saveRetryTimerRef.current = window.setTimeout(() => {
+              saveRetryTimerRef.current = null;
+              flushSave(false);
+            }, retryDelay);
+          }
+        }
+      });
+  }, []);
+
+  const scheduleSave = useCallback((kind: 'elements' | 'meta' = 'elements') => {
+    if (kind === 'elements') elementsDirtyRef.current = true;
+    else metaDirtyRef.current = true;
+    updateOffscreenFlag();
+
+    const pageId = activePageIdRef.current;
+    if (kind === 'elements' && pageId && loadedPageIdRef.current === pageId) {
+      savePageDraftLocal({
+        pageId,
+        bgType: bgTypeRef.current,
+        camera: { ...cameraRef.current },
+        elements: elementsRef.current,
+        savedAt: Date.now(),
+      });
+    }
+    setSaveStatus('dirty');
+
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current);
     }
+    const delay = kind === 'meta' ? 600 : 800;
     saveTimerRef.current = window.setTimeout(() => {
       saveTimerRef.current = null;
-      const pageId = activePageIdRef.current;
-      if (pageId) {
-        void fetch(`/api/pages/${pageId}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            bgType: bgTypeRef.current,
-            camera: cameraRef.current,
-            elements: elementsRef.current,
-          }),
-        }).catch(() => { /* fallback to localStorage below */ });
-      }
-      try {
-        localStorage.setItem(
-          STORAGE_KEY,
-          JSON.stringify({
-            v: 2,
-            elements: elementsRef.current,
-            camera: cameraRef.current,
-            bgType: bgTypeRef.current,
-          }),
-        );
-      } catch {
-        // Ignore quota / privacy-mode storage errors
-      }
-    }, 1500);
-  }, []);
+      flushSave(false);
+    }, delay);
+  }, [flushSave, updateOffscreenFlag]);
 
   const navigateTo = useCallback((nextRoute: '/' | '/notes' | '/draw', pageId?: string | null) => {
+    // Always flush any unsaved changes BEFORE switching activePageId or route!
+    flushSave(false);
+    setShowMoreMenu(false);
+    setShowDevicesMenu(false);
+
     const url = nextRoute === '/draw' && pageId
       ? `/draw?page=${encodeURIComponent(pageId)}`
       : nextRoute;
@@ -428,7 +571,22 @@ export default function App() {
       activePageIdRef.current = pageId;
     }
     setShowLanding(nextRoute === '/');
-  }, []);
+  }, [flushSave]);
+
+  const commitPageTitle = useCallback(() => {
+    const pageId = activePageIdRef.current;
+    const trimmed = pageTitleDraft.trim();
+    if (!trimmed || trimmed === activePageTitle) {
+      setPageTitleDraft(activePageTitle);
+      return;
+    }
+    setActivePageTitle(trimmed);
+    setPageTitleDraft(trimmed);
+    if (!pageId) return;
+    void patchPageMetaApi(pageId, { title: trimmed })
+      .then(() => setSaveStatus('saved'))
+      .catch(() => pushToast({ message: 'Could not rename page', tone: 'danger' }));
+  }, [pageTitleDraft, activePageTitle, pushToast]);
 
   useEffect(() => {
     const onPop = () => {
@@ -651,7 +809,7 @@ export default function App() {
     ctx.scale(cam.zoom, cam.zoom);
     for (const el of elementsRef.current) {
       if (elementIntersectsBounds(el, viewBounds)) {
-        renderBoardElement(ctx, el, byId, strokePathCacheRef.current);
+        renderBoardElement(ctx, el, byId, strokePathCacheRef.current, theme);
       }
     }
     ctx.restore();
@@ -670,12 +828,13 @@ export default function App() {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.translate(-cam.x * cam.zoom, -cam.y * cam.zoom);
     ctx.scale(cam.zoom, cam.zoom);
-    renderBoardElement(ctx, el, byId, strokePathCacheRef.current);
+    renderBoardElement(ctx, el, byId, strokePathCacheRef.current, settingsRef.current.paperTheme);
     ctx.restore();
   }, [buildElementMap]);
 
   const renderDraft = useCallback(
     (ctx: CanvasRenderingContext2D, draft: ActiveDraft, byId: Map<string, BoardElement>) => {
+      const theme = settingsRef.current.paperTheme;
       if (draft.kind === 'shape') {
         const r = normalizeRect(draft.start, draft.current, shiftHeldRef.current);
         const shapeEl: ShapeElement = {
@@ -693,11 +852,11 @@ export default function App() {
           bounds: computeShapeBounds(r),
           createdAt: 0,
         };
-        renderBoardElement(ctx, shapeEl, byId);
+        renderBoardElement(ctx, shapeEl, byId, undefined, theme);
         return;
       }
       const conn = buildDraftConnector(draft);
-      renderBoardElement(ctx, conn, byId);
+      renderBoardElement(ctx, conn, byId, undefined, theme);
     },
     [buildDraftConnector],
   );
@@ -1073,48 +1232,22 @@ export default function App() {
     return () => window.removeEventListener('resize', handleResize);
   }, [renderStaticLayer, renderActiveLayer, renderCursorLayer]);
 
-  // ── Restore saved board from localStorage on startup ──────────────────────
+  // ── Flush unsaved changes on tab close / hide / unmount ──────────────────
   useEffect(() => {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw) as {
-        elements?: BoardElement[];
-        strokes?: Stroke[];
-        camera?: Camera;
-        bgType?: BackgroundType;
-      };
-      if (Array.isArray(parsed.elements)) {
-        elementsRef.current = parsed.elements;
-      } else if (Array.isArray(parsed.strokes)) {
-        elementsRef.current = parsed.strokes;
-      }
-      if (
-        parsed.camera &&
-        typeof parsed.camera.x === 'number' &&
-        typeof parsed.camera.y === 'number' &&
-        typeof parsed.camera.zoom === 'number'
-      ) {
-        cameraRef.current = parsed.camera;
-        const pct = Math.round(parsed.camera.zoom * 100);
-        lastZoomPctRef.current = pct;
-        setZoomPct(pct);
-      }
-      if (parsed.bgType === 'dots' || parsed.bgType === 'grid' || parsed.bgType === 'lined' || parsed.bgType === 'plain') {
-        bgTypeRef.current = parsed.bgType;
-        setBgType(parsed.bgType);
-      }
-      renderStaticLayer();
-      renderActiveLayer();
-    } catch {
-      // Ignore malformed stored board data
-    }
-    return () => {
-      if (saveTimerRef.current !== null) {
-        window.clearTimeout(saveTimerRef.current);
-      }
+    const onBeforeUnload = () => flushSave(true);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') flushSave(true);
     };
-  }, [renderStaticLayer, renderActiveLayer]);
+    window.addEventListener('beforeunload', onBeforeUnload);
+    window.addEventListener('pagehide', onBeforeUnload);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      window.removeEventListener('pagehide', onBeforeUnload);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      flushSave(true);
+    };
+  }, [flushSave]);
 
   // ── Actions: Undo / Redo / Delete / Clear / Export / Bg / Label ───────────
   const selectElement = useCallback((id: string | null) => {
@@ -1123,60 +1256,144 @@ export default function App() {
     scheduleRender({ active: true });
   }, [scheduleRender]);
 
-  // Load page from SQLite when entering /draw
+  // Load page from SQLite when entering /draw (with strict loadedPageIdRef & smart auto-fit)
   useEffect(() => {
     if (route !== '/draw') return;
     let cancelled = false;
+    loadedPageIdRef.current = null;
+    elementsDirtyRef.current = false;
+    metaDirtyRef.current = false;
+
+    const applyPageData = (
+      pageId: string,
+      title: string,
+      bg: BackgroundType,
+      cam: Camera | null | undefined,
+      els: BoardElement[],
+      serverUpdatedAt: number,
+    ) => {
+      elementsRef.current = els;
+      setActivePageTitle(title || 'Untitled');
+      setPageTitleDraft(title || 'Untitled');
+      const nextBg = bg === 'dots' || bg === 'grid' || bg === 'lined' || bg === 'plain' ? bg : 'dots';
+      bgTypeRef.current = nextBg;
+      setBgType(nextBg);
+
+      let nextCam: Camera =
+        cam && typeof cam.x === 'number' && typeof cam.y === 'number' && typeof cam.zoom === 'number'
+          ? { ...cam }
+          : { x: 0, y: 0, zoom: 1 };
+
+      // Smart auto-fit: if saved camera drifted completely away from the notes, show the notes!
+      if (els.length > 0) {
+        const b = computeBoardBounds(els);
+        if (b) {
+          const vw = vpWidthRef.current / Math.max(0.05, nextCam.zoom);
+          const vh = vpHeightRef.current / Math.max(0.05, nextCam.zoom);
+          const visible = !(
+            b.maxX < nextCam.x ||
+            b.minX > nextCam.x + vw ||
+            b.maxY < nextCam.y ||
+            b.minY > nextCam.y + vh
+          );
+          if (!visible) {
+            const fitted = computeFitCamera(els, vpWidthRef.current, vpHeightRef.current);
+            if (fitted) {
+              nextCam = fitted;
+              pushToast({ message: 'Moved view to show your saved notes', tone: 'info' }, 3800);
+            }
+          }
+        }
+      }
+
+      cameraRef.current = nextCam;
+      const pct = Math.round(nextCam.zoom * 100);
+      lastZoomPctRef.current = pct;
+      setZoomPct(pct);
+
+      loadedPageIdRef.current = pageId;
+      historyRef.current = new CommandHistory();
+      syncHistoryFlags();
+      selectElement(null);
+      setSaveStatus('saved');
+      updateOffscreenFlag();
+      scheduleRender({ static: true, active: true });
+
+      // Offer 1-click recovery if a newer per-page offline draft exists
+      const draft = loadPageDraftLocal(pageId);
+      if (draft && draft.savedAt > serverUpdatedAt + 1000 && draft.elements.length > 0) {
+        pushToast(
+          {
+            message: `Unsaved offline draft found (${draft.elements.length} items)`,
+            tone: 'warning',
+            actionLabel: 'Recover',
+            onAction: () => {
+              elementsRef.current = draft.elements;
+              if (draft.camera) cameraRef.current = draft.camera;
+              if (draft.bgType) {
+                bgTypeRef.current = draft.bgType;
+                setBgType(draft.bgType);
+              }
+              scheduleRender({ static: true, active: true });
+              scheduleSave('elements');
+              pushToast({ message: 'Draft recovered & saving to SQLite', tone: 'success' });
+            },
+          },
+          10_000,
+        );
+      } else if (draft) {
+        clearPageDraftLocal(pageId);
+      }
+    };
+
     const load = async () => {
       let targetPageId = activePageIdRef.current;
       if (!targetPageId) {
         try {
-          const res = await fetch('/api/notebooks');
-          if (res.ok) {
-            const data = await res.json();
-            const firstPage = data.notebooks?.[0]?.pages?.[0];
-            if (firstPage?.id) {
-              targetPageId = firstPage.id;
-              if (!cancelled) {
-                setActivePageId(firstPage.id);
-                activePageIdRef.current = firstPage.id;
-                try {
-                  window.history.replaceState({}, '', `/draw?page=${encodeURIComponent(firstPage.id)}`);
-                } catch { /* ignore */ }
-              }
+          const nbs = await fetchNotebooks();
+          const firstPage = nbs?.[0]?.pages?.[0];
+          if (firstPage?.id) {
+            targetPageId = firstPage.id;
+            if (!cancelled) {
+              setActivePageId(firstPage.id);
+              activePageIdRef.current = firstPage.id;
+              try {
+                window.history.replaceState({}, '', `/draw?page=${encodeURIComponent(firstPage.id)}`);
+              } catch { /* ignore */ }
             }
           }
-        } catch { /* ignore */ }
+        } catch { /* handled below */ }
       }
       if (!targetPageId || cancelled) return;
       try {
-        const res = await fetch(`/api/pages/${targetPageId}`);
-        if (!res.ok || cancelled) return;
-        const pg = await res.json();
-        elementsRef.current = Array.isArray(pg.elements) ? pg.elements : [];
-        if (pg.camera && typeof pg.camera.x === 'number') {
-          cameraRef.current = pg.camera;
-          const pct = Math.round(pg.camera.zoom * 100);
-          lastZoomPctRef.current = pct;
-          setZoomPct(pct);
-        } else {
-          cameraRef.current = { x: 0, y: 0, zoom: 1 };
-          lastZoomPctRef.current = 100;
-          setZoomPct(100);
+        const pg = await fetchPageApi(targetPageId);
+        if (cancelled) return;
+        applyPageData(
+          pg.id,
+          pg.title,
+          pg.bgType,
+          pg.camera,
+          Array.isArray(pg.elements) ? pg.elements : [],
+          pg.updatedAt || 0,
+        );
+      } catch {
+        if (cancelled) return;
+        // Fallback safely to per-page offline draft without overwriting SQLite!
+        const draft = loadPageDraftLocal(targetPageId);
+        if (draft) {
+          elementsRef.current = draft.elements;
+          cameraRef.current = draft.camera || { x: 0, y: 0, zoom: 1 };
+          bgTypeRef.current = draft.bgType || 'dots';
+          setBgType(bgTypeRef.current);
+          scheduleRender({ static: true, active: true });
         }
-        if (pg.bgType === 'dots' || pg.bgType === 'grid' || pg.bgType === 'lined' || pg.bgType === 'plain') {
-          bgTypeRef.current = pg.bgType;
-          setBgType(pg.bgType);
-        }
-        historyRef.current = new CommandHistory();
-        syncHistoryFlags();
-        selectElement(null);
-        scheduleRender({ static: true, active: true });
-      } catch { /* ignore */ }
+        setSaveStatus('error');
+        pushToast({ message: 'Offline: could not reach SQLite backend', tone: 'warning' }, 5000);
+      }
     };
     void load();
     return () => { cancelled = true; };
-  }, [route, activePageId, scheduleRender, syncHistoryFlags, selectElement]);
+  }, [route, activePageId, scheduleRender, syncHistoryFlags, selectElement, updateOffscreenFlag, pushToast, scheduleSave]);
 
   const undo = useCallback(() => {
     if (!historyRef.current.undo(elementsRef.current)) return;
@@ -1239,7 +1456,7 @@ export default function App() {
     bgTypeRef.current = next;
     setBgType(next);
     scheduleRender({ static: true });
-    scheduleSave();
+    scheduleSave('meta');
   }, [scheduleRender, scheduleSave]);
 
   const togglePaperTheme = useCallback(() => {
@@ -1411,7 +1628,8 @@ export default function App() {
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    ctx.fillStyle = '#06090f';
+    const theme = settingsRef.current.paperTheme;
+    ctx.fillStyle = theme === 'light' ? '#f7f4eb' : '#06090f';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
     const byId = buildElementMap();
@@ -1419,7 +1637,7 @@ export default function App() {
     ctx.scale(scale, scale);
     ctx.translate(-worldX, -worldY);
     for (const el of elements) {
-      renderBoardElement(ctx, el, byId, strokePathCacheRef.current);
+      renderBoardElement(ctx, el, byId, strokePathCacheRef.current, theme);
     }
     ctx.restore();
 
@@ -1446,7 +1664,7 @@ export default function App() {
     lastZoomPctRef.current = 100;
     setZoomPct(100);
     scheduleRender({ static: true, active: true });
-    scheduleSave();
+    scheduleSave('meta');
   }, [scheduleRender, scheduleSave]);
 
   const autoPanToWorldPoint = useCallback((pt: Point2D, margin = 56): boolean => {
@@ -1497,8 +1715,25 @@ export default function App() {
     setZoomPct(pct);
     clampCursorIntoViewportOnPan();
     scheduleRender({ static: true, active: true });
-    scheduleSave();
+    scheduleSave('meta');
   }, [resetView, clampCursorIntoViewportOnPan, scheduleRender, scheduleSave]);
+
+  const zoomBy = useCallback((factor: number) => {
+    const cam = cameraRef.current;
+    const cx = vpWidthRef.current / 2;
+    const cy = vpHeightRef.current / 2;
+    const wb = screenToWorld(cx, cy, cam);
+    const nextZoom = Math.min(4, Math.max(0.2, cam.zoom * factor));
+    cam.zoom = nextZoom;
+    cam.x = wb.x - cx / nextZoom;
+    cam.y = wb.y - cy / nextZoom;
+    const pct = Math.round(nextZoom * 100);
+    lastZoomPctRef.current = pct;
+    setZoomPct(pct);
+    clampCursorIntoViewportOnPan();
+    scheduleRender({ static: true, active: true });
+    scheduleSave('meta');
+  }, [clampCursorIntoViewportOnPan, scheduleRender, scheduleSave]);
 
   const moveCursorBy = useCallback((dx: number, dy: number) => {
     cursorTargetWorldRef.current.x += dx;
@@ -1617,6 +1852,11 @@ export default function App() {
   // ── Keyboard shortcuts ───────────────────────────────────────────────────
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setShowPalette((v) => !v);
+        return;
+      }
       if (editingElIdRef.current) return;
       if (modalOpenRef.current) return;
 
@@ -1809,6 +2049,10 @@ export default function App() {
           windowCenterRef.current       = { ...center };
           needsWindowAlignRef.current   = true;
           sendToMobile('desktop.cursor', { mode: modHeldRef.current ? 'move' : 'draw' });
+          pushToast({
+            message: `${msg.payload.deviceName || 'Phone'} connected — ready to write!`,
+            tone: 'success',
+          }, 3500);
           scheduleRender({ active: true });
         }
         break;
@@ -2299,7 +2543,7 @@ export default function App() {
     undo, clearBoard, moveCursorBy, cancelRemoteDrawStrokes,
     enterMoveMode, exitMoveMode, getWritingWindow, getCachedStrokePath,
     autoPanToWorldPoint, eraseAtPoint, commitDraftElement, syncHistoryFlags,
-    scheduleSave, sendToMobile, scheduleRender, buildElementMap, selectElement,
+    scheduleSave, sendToMobile, scheduleRender, buildElementMap, selectElement, pushToast,
   ]);
 
   // ── Pairing ──────────────────────────────────────────────────────────────
@@ -2465,6 +2709,9 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (showTutorial) return; // TutorialModal handles its own Escape
+      if (showPalette) { setShowPalette(false); return; }
+      if (showMoreMenu) { setShowMoreMenu(false); return; }
+      if (showDevicesMenu) { setShowDevicesMenu(false); return; }
       if (showSettings) { setShowSettings(false); return; }
       if (showHelp) { setShowHelp(false); return; }
       if (showQrModal) { setShowQrModal(false); return; }
@@ -2472,7 +2719,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [showTutorial, showSettings, showHelp, showQrModal, showLanding, dismissLanding]);
+  }, [showTutorial, showPalette, showMoreMenu, showDevicesMenu, showSettings, showHelp, showQrModal, showLanding, dismissLanding]);
 
   // ── Wheel (pan + zoom) ───────────────────────────────────────────────────
   const onWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
@@ -2496,7 +2743,7 @@ export default function App() {
       clampCursorIntoViewportOnPan();
     }
     scheduleRender({ static: true, active: true });
-    scheduleSave();
+    scheduleSave('meta');
   };
 
   // ── Selection handle hit-testing ─────────────────────────────────────────
@@ -2882,7 +3129,7 @@ export default function App() {
       panningRef.current = null;
       clampCursorIntoViewportOnPan();
       scheduleRender({ active: true });
-      scheduleSave();
+      scheduleSave('meta');
       return;
     }
     if (e.pointerId !== localPointerIdRef.current) return;
@@ -3041,213 +3288,400 @@ export default function App() {
         );
       })()}
 
-      {/* ── Primary Header Toolbar ── */}
-      <div
-        data-scripta-ui="true"
-        style={{
-        position: 'fixed', top: 14, left: '50%', transform: 'translateX(-50%)',
-        display: 'flex', alignItems: 'center', gap: 5, padding: '6px 10px',
-        background: 'rgba(15,23,42,0.92)', border: '1px solid #334155',
-        borderRadius: 12, backdropFilter: 'blur(10px)',
-        boxShadow: '0 8px 24px rgba(0,0,0,0.35)',
-        userSelect: 'none',
-        maxWidth: 'calc(100vw - 24px)',
-        overflowX: 'auto',
-        scrollbarWidth: 'none',
-      }}>
-        <button
-          onClick={() => navigateTo('/notes')}
-          title="Back to Notebooks & Pages"
-          style={{
-            height: 28,
-            padding: '0 8px',
-            borderRadius: 7,
-            background: '#1e293b',
-            border: '1px solid #334155',
-            color: '#cbd5e1',
-            fontSize: 11.5,
-            fontWeight: 500,
-            cursor: 'pointer',
-            flexShrink: 0,
-          }}
-        >
-          ← Notes
-        </button>
+      {/* ── 3-Zone Floating Header Chrome (Phone button NEVER clips!) ── */}
+      <div data-scripta-ui="true" className="sc-topbar">
+        {/* Top-Left: Notes + Brand + Inline Page Title + Live Save Badge */}
+        <div className="sc-topbar-left">
+          <div className="sc-island" style={{ gap: 6 }}>
+            <button
+              onClick={() => navigateTo('/notes')}
+              title="Back to Notebooks & Pages"
+              className="sc-btn"
+              style={{
+                height: 30,
+                padding: '0 9px',
+                borderRadius: 8,
+                background: 'rgba(30, 41, 59, 0.9)',
+                border: '1px solid rgba(148, 163, 184, 0.2)',
+                color: '#e2e8f0',
+                fontSize: 12,
+                fontWeight: 600,
+                cursor: 'pointer',
+                flexShrink: 0,
+              }}
+            >
+              ← <span className="sc-hide-sm">Notes</span>
+            </button>
 
-        <button
-          onClick={openWelcome}
-          title="Home / Welcome"
-          aria-label="Open welcome page"
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 7,
-            padding: '0 6px 0 2px',
-            background: 'transparent',
-            border: 'none',
-            color: '#f8fafc',
-            cursor: 'pointer',
-            flexShrink: 0,
-          }}
-        >
-          <img
-            src={assetUrl('logo.png')}
-            alt=""
-            width={22}
-            height={22}
-            style={{ borderRadius: 6, objectFit: 'contain', display: 'block' }}
-          />
-          <span style={{ fontSize: 13, fontWeight: 700, letterSpacing: 0.4 }}>Scripta</span>
-        </button>
+            <button
+              onClick={openWelcome}
+              title="Home / Welcome"
+              aria-label="Open welcome page"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+                padding: '0 2px',
+                background: 'transparent',
+                border: 'none',
+                color: '#f8fafc',
+                cursor: 'pointer',
+                flexShrink: 0,
+              }}
+            >
+              <img
+                src={assetUrl('logo.png')}
+                alt=""
+                width={22}
+                height={22}
+                style={{ borderRadius: 6, objectFit: 'contain', display: 'block' }}
+              />
+              <span className="sc-brand-text" style={{ fontSize: 13, fontWeight: 700, letterSpacing: 0.2 }}>
+                Scripta
+              </span>
+            </button>
 
-        <Divider />
+            <Divider />
 
-        <button onClick={() => setTool('select')} title="Select / Move / Resize (V)" aria-label="Select" style={iconBtnStyle(tool === 'select')}>
-          <SelectSvg />
-        </button>
-        <button onClick={() => { setTool('pen'); selectElement(null); }} title="Pen (P)" aria-label="Pen" style={iconBtnStyle(tool === 'pen')}>
-          <PenSvg />
-        </button>
-        <button onClick={() => { setTool('highlighter'); selectElement(null); }} title="Highlighter (H)" aria-label="Highlighter" style={iconBtnStyle(tool === 'highlighter')}>
-          <HighlighterSvg />
-        </button>
-        <button onClick={() => { setTool('eraser'); selectElement(null); }} title="Eraser (E)" aria-label="Eraser" style={iconBtnStyle(tool === 'eraser')}>
-          <EraserSvg />
-        </button>
+            <input
+              value={pageTitleDraft}
+              onChange={(e) => setPageTitleDraft(e.target.value)}
+              onBlur={commitPageTitle}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  e.currentTarget.blur();
+                } else if (e.key === 'Escape') {
+                  setPageTitleDraft(activePageTitle);
+                  e.currentTarget.blur();
+                }
+              }}
+              aria-label="Page title"
+              title="Click to rename page"
+              className="sc-page-title-input"
+            />
 
-        <Divider />
-
-        <button onClick={() => { setTool('rect'); selectElement(null); }} title="Rectangle (R · Shift for square)" aria-label="Rectangle" style={iconBtnStyle(tool === 'rect')}>
-          <RectSvg />
-        </button>
-        <button onClick={() => { setTool('ellipse'); selectElement(null); }} title="Circle / Ellipse (O · Shift for circle)" aria-label="Ellipse" style={iconBtnStyle(tool === 'ellipse')}>
-          <EllipseSvg />
-        </button>
-        <button onClick={() => { setTool('diamond'); selectElement(null); }} title="Diamond / Decision (D)" aria-label="Diamond" style={iconBtnStyle(tool === 'diamond')}>
-          <DiamondSvg />
-        </button>
-        <button onClick={() => { setTool('line'); selectElement(null); }} title="Line (L · Shift snaps angle)" aria-label="Line" style={iconBtnStyle(tool === 'line')}>
-          <LineSvg />
-        </button>
-        <button onClick={() => { setTool('arrow'); selectElement(null); }} title="Arrow Connector (A · snaps to shape ports)" aria-label="Arrow" style={iconBtnStyle(tool === 'arrow')}>
-          <ArrowSvg />
-        </button>
-
-        <Divider />
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: 5, padding: '0 2px' }}>
-          {(settings.paperTheme === 'light'
-            ? ['#1e293b', '#0284c7', '#059669', '#d97706', '#e11d48']
-            : COLORS
-          ).map((c) => (
-            <button key={c} onClick={() => setColor(c)} title={`Color ${c}`} aria-label={`Color ${c}`} style={{
-              width: 18, height: 18, borderRadius: '50%', background: c, padding: 0, cursor: 'pointer',
-              border: color === c ? (settings.paperTheme === 'light' ? '2px solid #0f172a' : '2px solid #fff') : '2px solid transparent',
-              boxSizing: 'border-box',
-            }} />
-          ))}
+            <button
+              onClick={() => {
+                if (saveStatus === 'error' || saveStatus === 'dirty') flushSave(false);
+              }}
+              title={
+                saveStatus === 'saved'
+                  ? 'All changes saved to SQLite'
+                  : saveStatus === 'saving'
+                    ? 'Saving to SQLite...'
+                    : saveStatus === 'dirty'
+                      ? 'Unsaved changes — click to save now'
+                      : 'Offline — draft saved locally; click to retry'
+              }
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                padding: '3px 7px',
+                borderRadius: 999,
+                fontSize: 11,
+                fontWeight: 600,
+                cursor: saveStatus === 'error' || saveStatus === 'dirty' ? 'pointer' : 'default',
+                flexShrink: 0,
+                border: `1px solid ${
+                  saveStatus === 'saved'
+                    ? 'rgba(52,211,153,0.28)'
+                    : saveStatus === 'error'
+                      ? 'rgba(251,191,36,0.48)'
+                      : 'rgba(56,189,248,0.35)'
+                }`,
+                background:
+                  saveStatus === 'saved'
+                    ? 'rgba(16,185,129,0.1)'
+                    : saveStatus === 'error'
+                      ? 'rgba(245,158,11,0.14)'
+                      : 'rgba(56,189,248,0.12)',
+                color:
+                  saveStatus === 'saved'
+                    ? '#6ee7b7'
+                    : saveStatus === 'error'
+                      ? '#fde68a'
+                      : '#7dd3fc',
+              }}
+            >
+              <span
+                className={`sc-live-dot ${saveStatus === 'saving' ? 'sc-pulse' : ''}`}
+                style={{
+                  width: 6,
+                  height: 6,
+                  background:
+                    saveStatus === 'saved'
+                      ? '#34d399'
+                      : saveStatus === 'error'
+                        ? '#fbbf24'
+                        : '#38bdf8',
+                }}
+              />
+              <span className="sc-hide-sm">
+                {saveStatus === 'saved'
+                  ? 'Saved'
+                  : saveStatus === 'saving'
+                    ? 'Saving…'
+                    : saveStatus === 'dirty'
+                      ? 'Sync'
+                      : 'Retry'}
+              </span>
+            </button>
+          </div>
         </div>
 
-        <Divider />
+        {/* Top-Center: Compact Core Tools Only */}
+        <div className="sc-topbar-center">
+          <div className="sc-island">
+            <button onClick={() => setTool('select')} title="Select / Move / Resize (V)" aria-label="Select" className="sc-tool-btn" data-active={tool === 'select'}>
+              <SelectSvg />
+            </button>
+            <button onClick={() => { setTool('pen'); selectElement(null); }} title="Pen (P)" aria-label="Pen" className="sc-tool-btn" data-active={tool === 'pen'}>
+              <PenSvg />
+            </button>
+            <button onClick={() => { setTool('highlighter'); selectElement(null); }} title="Highlighter (H)" aria-label="Highlighter" className="sc-tool-btn" data-active={tool === 'highlighter'}>
+              <HighlighterSvg />
+            </button>
+            <button onClick={() => { setTool('eraser'); selectElement(null); }} title="Eraser (E)" aria-label="Eraser" className="sc-tool-btn" data-active={tool === 'eraser'}>
+              <EraserSvg />
+            </button>
 
+            <Divider />
+
+            <button onClick={() => { setTool('rect'); selectElement(null); }} title="Rectangle (R · Shift for square)" aria-label="Rectangle" className="sc-tool-btn" data-active={tool === 'rect'}>
+              <RectSvg />
+            </button>
+            <button onClick={() => { setTool('ellipse'); selectElement(null); }} title="Circle / Ellipse (O · Shift for circle)" aria-label="Ellipse" className="sc-tool-btn" data-active={tool === 'ellipse'}>
+              <EllipseSvg />
+            </button>
+            <button onClick={() => { setTool('diamond'); selectElement(null); }} title="Diamond / Decision (D)" aria-label="Diamond" className="sc-tool-btn" data-active={tool === 'diamond'}>
+              <DiamondSvg />
+            </button>
+            <button onClick={() => { setTool('line'); selectElement(null); }} title="Line (L · Shift snaps angle)" aria-label="Line" className="sc-tool-btn" data-active={tool === 'line'}>
+              <LineSvg />
+            </button>
+            <button onClick={() => { setTool('arrow'); selectElement(null); }} title="Arrow Connector (A · snaps to shape ports)" aria-label="Arrow" className="sc-tool-btn" data-active={tool === 'arrow'}>
+              <ArrowSvg />
+            </button>
+
+            <Divider />
+
+            <button onClick={undo} disabled={!canUndo} title="Undo (Ctrl+Z)" aria-label="Undo" className="sc-tool-btn">
+              <UndoSvg />
+            </button>
+            <button onClick={redo} disabled={!canRedo} title="Redo (Ctrl+Shift+Z)" aria-label="Redo" className="sc-tool-btn">
+              <RedoSvg />
+            </button>
+          </div>
+        </div>
+
+        {/* Top-Right: Prominent Phone Connect Button + Overflow Menu */}
+        <div className="sc-topbar-right">
+          <div className="sc-island" style={{ gap: 6 }}>
+            <button
+              onClick={() => {
+                setShowMoreMenu(false);
+                if (phoneConnected) setShowDevicesMenu((v) => !v);
+                else void startPairing();
+              }}
+              data-connected={phoneConnected}
+              data-moving={phoneConnected && modHeld}
+              className="sc-phone-btn"
+              title={
+                phoneConnected
+                  ? (modHeld ? 'Phone connected (Move mode) — click for devices' : 'Phone connected — click for devices')
+                  : 'Connect phone as wireless drawing tablet'
+              }
+              aria-label={phoneConnected ? 'Connected devices' : 'Connect phone'}
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                <rect width="14" height="20" x="5" y="2" rx="2" ry="2" />
+                <path d="M12 18h.01" />
+              </svg>
+              <span className="sc-phone-label">
+                {phoneConnected ? (modHeld ? 'Moving' : 'Phone Live') : 'Connect Phone'}
+              </span>
+              <span
+                className={`sc-live-dot ${phoneConnected ? 'sc-pulse' : ''}`}
+                style={{
+                  background: phoneConnected ? (modHeld ? '#38bdf8' : '#34d399') : '#bae6fd',
+                }}
+              />
+            </button>
+
+            <button
+              onClick={() => {
+                setShowDevicesMenu(false);
+                setShowMoreMenu((v) => !v);
+              }}
+              title="Board options (Export, Theme, Background, Clear)"
+              aria-label="More board options"
+              className="sc-tool-btn"
+              data-active={showMoreMenu}
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+                <circle cx="5" cy="12" r="1.8" />
+                <circle cx="12" cy="12" r="1.8" />
+                <circle cx="19" cy="12" r="1.8" />
+              </svg>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* ── Overflow Board Menu (⋯) ── */}
+      {showMoreMenu && (
+        <div
+          data-scripta-ui="true"
+          className="sc-pop-in"
+          style={{
+            position: 'fixed',
+            top: 62,
+            right: 12,
+            width: 224,
+            background: 'rgba(15, 23, 42, 0.97)',
+            border: '1px solid rgba(148, 163, 184, 0.25)',
+            borderRadius: 13,
+            padding: 8,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 3,
+            boxShadow: '0 16px 36px rgba(0,0,0,0.52)',
+            zIndex: 52,
+            color: '#f8fafc',
+            backdropFilter: 'blur(14px)',
+          }}
+        >
+          <MenuRow
+            icon={<BgSvg bg={bgType} />}
+            label={`Pattern: ${bgType.charAt(0).toUpperCase() + bgType.slice(1)}`}
+            onClick={() => { cycleBg(); }}
+          />
+          <MenuRow
+            icon={<PaperThemeSvg theme={settings.paperTheme} />}
+            label={settings.paperTheme === 'light' ? 'Switch to Dark Mode' : 'Switch to Light Paper'}
+            onClick={() => { togglePaperTheme(); }}
+          />
+          <MenuRow
+            icon={<DownloadSvg />}
+            label="Export PNG"
+            onClick={() => { setShowMoreMenu(false); exportPng(); }}
+          />
+          <MenuRow
+            icon={
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" y1="15" x2="12" y2="3" />
+              </svg>
+            }
+            label="Backup All (JSON)"
+            onClick={() => {
+              setShowMoreMenu(false);
+              void downloadWorkspaceBackup()
+                .then(() => pushToast({ message: 'Backup JSON downloaded', tone: 'success' }))
+                .catch(() => pushToast({ message: 'Backup failed', tone: 'danger' }));
+            }}
+          />
+          <div style={{ height: 1, background: 'rgba(148,163,184,0.14)', margin: '4px 2px' }} />
+          <MenuRow
+            icon={<ClearSvg />}
+            label="Clear Board (Undoable)"
+            danger
+            onClick={() => {
+              setShowMoreMenu(false);
+              clearBoard();
+              pushToast({
+                message: 'Board cleared',
+                tone: 'warning',
+                actionLabel: 'Undo',
+                onAction: () => undo(),
+              }, 6000);
+            }}
+          />
+        </div>
+      )}
+
+      {/* ── Floating Style Dock (Colors & Stroke Width) ── */}
+      <div data-scripta-ui="true" className="sc-style-dock">
+        {(settings.paperTheme === 'light'
+          ? ['#1e293b', '#0284c7', '#059669', '#d97706', '#e11d48']
+          : COLORS
+        ).map((c) => (
+          <button
+            key={c}
+            onClick={() => setColor(c)}
+            title={`Ink color ${c}`}
+            aria-label={`Color ${c}`}
+            className="sc-btn"
+            style={{
+              width: 20,
+              height: 20,
+              borderRadius: '50%',
+              background: c,
+              padding: 0,
+              cursor: 'pointer',
+              border: color === c
+                ? (settings.paperTheme === 'light' ? '2.5px solid #0f172a' : '2.5px solid #fff')
+                : '2px solid rgba(255,255,255,0.15)',
+              boxShadow: color === c ? `0 0 10px ${c}88` : 'none',
+            }}
+          />
+        ))}
+        <div style={{ width: 18, height: 1, background: 'rgba(148,163,184,0.2)', flexShrink: 0 }} className="sc-hide-sm" />
         {WIDTHS.map((w, idx) => (
           <button
             key={w}
             onClick={() => setWidth(w)}
             title={`Stroke width ${w}px`}
             aria-label={`Stroke width ${w}px`}
-            style={iconBtnStyle(width === w)}
+            className="sc-tool-btn"
+            data-active={width === w}
+            style={{ width: 28, height: 28 }}
           >
-            <span style={{
-              width: 4 + idx * 3,
-              height: 4 + idx * 3,
-              borderRadius: '50%',
-              background: '#f8fafc',
-              display: 'block',
-            }} />
+            <span
+              style={{
+                width: 4 + idx * 3,
+                height: 4 + idx * 3,
+                borderRadius: '50%',
+                background: '#f8fafc',
+                display: 'block',
+              }}
+            />
           </button>
         ))}
-
-        <Divider />
-
-        <button
-          onClick={cycleBg}
-          title={`Background: ${bgType} (click to switch)`}
-          aria-label={`Background: ${bgType}`}
-          style={iconBtnStyle(false)}
-        >
-          <BgSvg bg={bgType} />
-        </button>
-
-        <button
-          onClick={togglePaperTheme}
-          title={`Paper theme: ${settings.paperTheme === 'light' ? 'Light Paper' : 'Dark'} (click to switch)`}
-          aria-label={`Paper theme: ${settings.paperTheme}`}
-          style={iconBtnStyle(settings.paperTheme === 'light')}
-        >
-          <PaperThemeSvg theme={settings.paperTheme} />
-        </button>
-
-        <Divider />
-
-        <button onClick={undo} disabled={!canUndo} title="Undo (Ctrl+Z)" aria-label="Undo" style={iconBtnStyle(false, !canUndo)}>
-          <UndoSvg />
-        </button>
-        <button onClick={redo} disabled={!canRedo} title="Redo (Ctrl+Shift+Z)" aria-label="Redo" style={iconBtnStyle(false, !canRedo)}>
-          <RedoSvg />
-        </button>
-        <button onClick={clearBoard} title="Clear Board" aria-label="Clear Board" style={iconBtnStyle(false)}>
-          <ClearSvg />
-        </button>
-        <button onClick={exportPng} title="Export PNG" aria-label="Export PNG" style={iconBtnStyle(false)}>
-          <DownloadSvg />
-        </button>
-
-        <Divider />
-
-        <button
-          onClick={() => {
-            if (phoneConnected) setShowDevicesMenu((v) => !v);
-            else void startPairing();
-          }}
-          title={
-            phoneConnected
-              ? (modHeld ? 'Phone connected (Move mode) — click for devices' : 'Phone connected — click for devices')
-              : 'Connect phone as wireless tablet'
-          }
-          aria-label={phoneConnected ? 'Connected devices' : 'Connect phone'}
-          style={{
-            position: 'relative',
-            height: 32,
-            width: 32,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            borderRadius: 8,
-            cursor: 'pointer',
-            flexShrink: 0,
-            color: phoneConnected ? '#f8fafc' : '#7dd3fc',
-            background: phoneConnected
-              ? (modHeld ? 'rgba(3, 105, 161, 0.55)' : 'rgba(6, 95, 70, 0.55)')
-              : 'rgba(2, 132, 199, 0.16)',
-            border: `1px solid ${phoneConnected ? (modHeld ? 'rgba(56,189,248,0.6)' : 'rgba(16,185,129,0.55)') : 'rgba(56,189,248,0.4)'}`,
-          }}
-        >
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <rect width="14" height="20" x="5" y="2" rx="2" ry="2" />
-            <path d="M12 18h.01" />
-          </svg>
-          <span style={{
-            position: 'absolute',
-            top: 4,
-            right: 4,
-            width: 6,
-            height: 6,
-            borderRadius: '50%',
-            background: phoneConnected ? (modHeld ? '#38bdf8' : '#34d399') : '#94a3b8',
-          }} />
-        </button>
       </div>
+
+      {/* ── Off-screen Content Recovery Pill ── */}
+      {contentOffscreen && route === '/draw' && (
+        <button
+          data-scripta-ui="true"
+          onClick={zoomToFit}
+          className="sc-btn sc-toast-in"
+          style={{
+            position: 'fixed',
+            bottom: 68,
+            left: '50%',
+            transform: 'translateX(-50%)',
+            zIndex: 32,
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 8,
+            padding: '8px 14px',
+            borderRadius: 999,
+            background: 'rgba(2, 132, 199, 0.92)',
+            color: '#f0f9ff',
+            border: '1px solid rgba(125, 211, 252, 0.7)',
+            boxShadow: '0 10px 26px rgba(2, 132, 199, 0.42)',
+            fontSize: 12.5,
+            fontWeight: 600,
+            cursor: 'pointer',
+          }}
+        >
+          <span>Your notes are off-screen · Jump to content</span>
+        </button>
+      )}
 
       {/* ── Subtle low-opacity canvas status indicator ── */}
       {phoneConnected && (
@@ -3368,11 +3802,14 @@ export default function App() {
 
       {/* ── Contextual Properties Sub-bar (Shapes / Connectors / Selection) ── */}
       {(showConnectorOptions || showShapeOptions || selectedEl) && (
-        <div style={{
-          position: 'fixed', top: 64, left: '50%', transform: 'translateX(-50%)',
+        <div
+          data-scripta-ui="true"
+          className="sc-subbar sc-pop-in"
+          style={{
           display: 'flex', alignItems: 'center', gap: 6, padding: '5px 10px',
-          background: 'rgba(15,23,42,0.9)', border: '1px solid #334155',
-          borderRadius: 10, backdropFilter: 'blur(8px)', fontSize: 11, color: '#cbd5e1',
+          background: 'rgba(15,23,42,0.92)', border: '1px solid rgba(148,163,184,0.2)',
+          borderRadius: 10, backdropFilter: 'blur(12px)', fontSize: 11, color: '#cbd5e1',
+          boxShadow: '0 8px 20px rgba(0,0,0,0.35)',
           userSelect: 'none', whiteSpace: 'nowrap',
         }}>
           {(showShapeOptions || showConnectorOptions) && (
@@ -3461,30 +3898,81 @@ export default function App() {
         </div>
       )}
 
-      {/* ── Zoom / Fit / Reset / Settings / Help ── */}
-      <div style={{
-        position: 'fixed', bottom: 14, right: 14, display: 'flex', gap: 6,
-        alignItems: 'center',
-      }}>
-        <button onClick={zoomToFit} title="Zoom to fit all elements" style={{
-          background: 'rgba(15,23,42,0.85)', color: '#94a3b8',
-          border: '1px solid #334155', borderRadius: 8,
-          padding: '6px 10px', fontSize: 12, cursor: 'pointer',
-        }}>
+      {/* ── Zoom / Fit / Command Palette / Settings / Help ── */}
+      <div
+        data-scripta-ui="true"
+        className="sc-island"
+        style={{
+          position: 'fixed',
+          bottom: 12,
+          right: 12,
+          zIndex: 30,
+          gap: 4,
+          padding: '4px 6px',
+        }}
+      >
+        <button
+          onClick={() => setShowPalette(true)}
+          title="Quick jump & commands (Ctrl+K)"
+          className="sc-btn"
+          style={{
+            background: 'rgba(30,41,59,0.85)',
+            color: '#94a3b8',
+            border: '1px solid rgba(148,163,184,0.2)',
+            borderRadius: 7,
+            padding: '4px 8px',
+            fontSize: 11,
+            fontWeight: 600,
+            cursor: 'pointer',
+          }}
+        >
+          ⌘K
+        </button>
+        <Divider />
+        <button onClick={() => zoomBy(0.85)} title="Zoom out" aria-label="Zoom out" className="sc-tool-btn" style={{ width: 26, height: 26, fontSize: 15 }}>−</button>
+        <button
+          onClick={resetView}
+          title="Reset zoom to 100%"
+          className="sc-btn"
+          style={{
+            background: 'transparent',
+            color: '#cbd5e1',
+            border: 'none',
+            borderRadius: 6,
+            padding: '4px 6px',
+            fontSize: 11.5,
+            fontWeight: 600,
+            cursor: 'pointer',
+            minWidth: 44,
+          }}
+        >
+          {zoomPct}%
+        </button>
+        <button onClick={() => zoomBy(1.18)} title="Zoom in" aria-label="Zoom in" className="sc-tool-btn" style={{ width: 26, height: 26, fontSize: 15 }}>+</button>
+        <button
+          onClick={zoomToFit}
+          title="Zoom to fit all elements"
+          className="sc-btn"
+          style={{
+            background: 'rgba(30,41,59,0.85)',
+            color: '#cbd5e1',
+            border: '1px solid rgba(148,163,184,0.2)',
+            borderRadius: 7,
+            padding: '4px 8px',
+            fontSize: 11.5,
+            fontWeight: 500,
+            cursor: 'pointer',
+          }}
+        >
           Fit
         </button>
-        <button onClick={resetView} title="Reset zoom and re-centre cursor" style={{
-          background: 'rgba(15,23,42,0.85)', color: '#94a3b8',
-          border: '1px solid #334155', borderRadius: 8,
-          padding: '6px 10px', fontSize: 12, cursor: 'pointer',
-        }}>
-          {zoomPct}% · Reset View
-        </button>
+        <Divider />
         <button
           onClick={openSettings}
           title="Settings (Ctrl+,)"
           aria-label="Settings"
-          style={floatingIconBtnStyle()}
+          className="sc-tool-btn"
+          style={{ width: 28, height: 28 }}
         >
           <SettingsSvg />
         </button>
@@ -3492,7 +3980,8 @@ export default function App() {
           onClick={openHelp}
           title="Help & Shortcuts (?)"
           aria-label="Help"
-          style={floatingIconBtnStyle()}
+          className="sc-tool-btn"
+          style={{ width: 28, height: 28 }}
         >
           <HelpSvg />
         </button>
@@ -3575,9 +4064,38 @@ export default function App() {
           <NotesView
             onOpenPage={(pageId) => navigateTo('/draw', pageId)}
             onOpenLanding={() => navigateTo('/')}
+            onConnectPhone={() => {
+              if (phoneConnected) setShowDevicesMenu(true);
+              else void startPairing();
+            }}
+            phoneConnected={phoneConnected}
+            onOpenPalette={() => setShowPalette(true)}
+            onToast={pushToast}
           />
         </div>
       )}
+
+      {/* ── Global Quick Switcher (Ctrl+K) ── */}
+      <CommandPalette
+        open={showPalette}
+        onClose={() => setShowPalette(false)}
+        onOpenPage={(pageId) => navigateTo('/draw', pageId)}
+        onOpenNotes={() => navigateTo('/notes')}
+        onConnectPhone={() => {
+          if (phoneConnected) setShowDevicesMenu(true);
+          else void startPairing();
+        }}
+        onToggleTheme={route === '/draw' ? togglePaperTheme : undefined}
+        onExportPng={route === '/draw' ? exportPng : undefined}
+        onBackup={() => {
+          void downloadWorkspaceBackup()
+            .then(() => pushToast({ message: 'Backup JSON downloaded', tone: 'success' }))
+            .catch(() => pushToast({ message: 'Backup failed', tone: 'danger' }));
+        }}
+      />
+
+      {/* ── Non-blocking Toast Notifications ── */}
+      <ToastHost toasts={toasts} onDismiss={dismissToast} />
 
       {/* ── Landing / Tutorial / Settings / Help ── */}
       {showLanding && (
@@ -3614,25 +4132,46 @@ export default function App() {
 }
 
 function Divider() {
-  return <div style={{ width: 1, height: 20, background: '#334155', flexShrink: 0 }} />;
+  return <div style={{ width: 1, height: 20, background: 'rgba(148,163,184,0.2)', flexShrink: 0 }} />;
 }
 
-function iconBtnStyle(active: boolean, disabled = false): React.CSSProperties {
-  return {
-    width: 32,
-    height: 32,
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    background: active ? '#1e293b' : 'transparent',
-    color: '#f8fafc',
-    border: `1px solid ${active ? '#38bdf8' : 'transparent'}`,
-    borderRadius: 8,
-    padding: 0,
-    cursor: disabled ? 'default' : 'pointer',
-    opacity: disabled ? 0.35 : 1,
-    flexShrink: 0,
-  };
+function MenuRow({
+  icon,
+  label,
+  onClick,
+  danger = false,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  onClick: () => void;
+  danger?: boolean;
+}) {
+  return (
+    <button
+      onClick={onClick}
+      className="sc-btn"
+      style={{
+        width: '100%',
+        display: 'flex',
+        alignItems: 'center',
+        gap: 9,
+        padding: '8px 10px',
+        borderRadius: 8,
+        border: '1px solid transparent',
+        background: 'transparent',
+        color: danger ? '#fda4af' : '#e2e8f0',
+        fontSize: 12.5,
+        fontWeight: 500,
+        cursor: 'pointer',
+        textAlign: 'left',
+      }}
+    >
+      <span style={{ display: 'inline-flex', width: 16, height: 16, alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+        {icon}
+      </span>
+      <span>{label}</span>
+    </button>
+  );
 }
 
 function pillBtnStyle(active: boolean): React.CSSProperties {
@@ -3643,22 +4182,6 @@ function pillBtnStyle(active: boolean): React.CSSProperties {
     borderRadius: 6,
     padding: '3px 8px',
     fontSize: 11,
-    cursor: 'pointer',
-  };
-}
-
-function floatingIconBtnStyle(): React.CSSProperties {
-  return {
-    width: 32,
-    height: 32,
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    background: 'rgba(15,23,42,0.85)',
-    color: '#94a3b8',
-    border: '1px solid #334155',
-    borderRadius: 8,
-    padding: 0,
     cursor: 'pointer',
   };
 }

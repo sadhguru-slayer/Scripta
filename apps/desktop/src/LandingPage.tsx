@@ -33,8 +33,8 @@ const FEATURES = [
   },
   {
     icon: <UndoSvg />,
-    title: 'Auto-save',
-    body: 'Your board is saved locally and ready when you return.',
+    title: 'Persistent storage',
+    body: 'Auto-saves every stroke to SQLite with offline draft recovery and JSON backups.',
   },
 ];
 
@@ -96,7 +96,7 @@ export function LandingPage({ onStart, onTour, onConnect, onSkip }: LandingPageP
         </section>
 
         <footer style={footer}>
-          Auto-saves locally · Works offline after load · Replay this page anytime from the logo or Help
+          Persistent SQLite storage · Real drawing previews · Replay this page anytime from the logo or Help
         </footer>
       </div>
     </div>

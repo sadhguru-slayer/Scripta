@@ -6,4 +6,10 @@ services:
     environment:
       - PORT=8080
       - STATIC_DIR=/app/dist
+      - DB_PATH=/app/data/scripta.db
+    volumes:
+      - scripta-data:/app/data
     restart: unless-stopped
+
+volumes:
+  scripta-data:

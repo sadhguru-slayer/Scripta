@@ -29,16 +29,27 @@ func main() {
 		}
 	}
 
-	dbPath := os.Getenv("DB_PATH")
-	if dbPath == "" {
-		dbPath = filepath.Join("data", "scripta.db")
-	}
-	st, err := store.Open(dbPath)
+	dbPath := resolveDBPath(os.Getenv("DB_PATH"))
+	absDBPath, err := filepath.Abs(dbPath)
 	if err != nil {
-		log.Error("failed to open sqlite store", "path", dbPath, "err", err)
+		absDBPath = dbPath
+	}
+	st, err := store.Open(absDBPath)
+	if err != nil {
+		log.Error("failed to open sqlite store", "path", absDBPath, "err", err)
 		os.Exit(1)
 	}
 	defer st.Close()
+	if stats, err := st.Stats(); err == nil {
+		log.Info("sqlite store ready",
+			"path", absDBPath,
+			"notebooks", stats.Notebooks,
+			"pages", stats.Pages,
+			"elements", stats.Elements,
+		)
+	} else {
+		log.Info("sqlite store ready", "path", absDBPath)
+	}
 
 	h := hub.New(log)
 	apiHandler := api.NewServer(h, st, log)
@@ -66,6 +77,20 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
+}
+
+func resolveDBPath(envPath string) string {
+	if envPath != "" {
+		return envPath
+	}
+	backendLocal := filepath.Join("backend", "data", "scripta.db")
+	defaultLocal := filepath.Join("data", "scripta.db")
+	if _, err := os.Stat(backendLocal); err == nil {
+		if _, err2 := os.Stat(defaultLocal); err2 != nil {
+			return backendLocal
+		}
+	}
+	return defaultLocal
 }
 
 func withStaticApps(apiHandler http.Handler, staticDir string, log *slog.Logger) http.Handler {

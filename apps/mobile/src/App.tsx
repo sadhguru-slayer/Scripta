@@ -300,6 +300,7 @@ export default function App() {
       reconnectRef.current = 0;
       setStatus('connected');
       setErrorMsg(null);
+      try { navigator.vibrate?.(30); } catch { /* ignore */ }
       const { w, h } = vpSizeRef.current;
       const rotated = isSoftwareRotated(horizontalModeRef.current, w, h);
       sendMsg('pad.resize', { aspectRatio: getTabletAspect(w, h, rotated) });

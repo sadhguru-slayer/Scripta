@@ -1,0 +1,319 @@
+import {
+  isConnectorElement,
+  isShapeElement,
+  type BackgroundType,
+  type BoardElement,
+  type Camera,
+} from '@scripta/shared';
+
+export interface PageSummary {
+  id: string;
+  notebookId: string;
+  title: string;
+  sortOrder: number;
+  bgType: BackgroundType;
+  elementCount: number;
+  pinned: boolean;
+  thumbnailSvg?: string;
+  updatedAt: number;
+}
+
+export interface NotebookSummary {
+  id: string;
+  title: string;
+  color: string;
+  createdAt: number;
+  updatedAt: number;
+  pages: PageSummary[];
+}
+
+export interface PageDetail {
+  id: string;
+  notebookId: string;
+  title: string;
+  bgType: BackgroundType;
+  pinned: boolean;
+  camera: Camera;
+  elements: BoardElement[];
+  elementCount: number;
+  thumbnailSvg?: string;
+  updatedAt: number;
+}
+
+export interface WorkspaceStats {
+  notebooks: number;
+  pages: number;
+  elements: number;
+  activeDaysLast7: number;
+  updatedToday: number;
+  daysActive: boolean[];
+}
+
+export async function fetchNotebooks(): Promise<NotebookSummary[]> {
+  const res = await fetch('/api/notebooks');
+  if (!res.ok) throw new Error(`Failed to load notebooks (${res.status})`);
+  const data = await res.json();
+  return (data.notebooks || []) as NotebookSummary[];
+}
+
+export async function fetchWorkspaceStats(): Promise<WorkspaceStats | null> {
+  try {
+    const res = await fetch('/api/workspace/stats');
+    if (!res.ok) return null;
+    return (await res.json()) as WorkspaceStats;
+  } catch {
+    return null;
+  }
+}
+
+export async function createNotebookApi(title: string, color?: string): Promise<NotebookSummary> {
+  const res = await fetch('/api/notebooks', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title, color }),
+  });
+  if (!res.ok) throw new Error(`Failed to create notebook (${res.status})`);
+  return (await res.json()) as NotebookSummary;
+}
+
+export async function updateNotebookApi(
+  id: string,
+  patch: { title?: string; color?: string },
+): Promise<void> {
+  const res = await fetch(`/api/notebooks/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) throw new Error(`Failed to update notebook (${res.status})`);
+}
+
+export async function deleteNotebookApi(id: string): Promise<void> {
+  const res = await fetch(`/api/notebooks/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  if (!res.ok) throw new Error(`Failed to delete notebook (${res.status})`);
+}
+
+export async function createPageApi(
+  notebookId: string,
+  opts?: {
+    title?: string;
+    bgType?: BackgroundType;
+    camera?: Camera;
+    elements?: BoardElement[];
+    thumbnailSvg?: string;
+  },
+): Promise<PageSummary> {
+  const res = await fetch(`/api/notebooks/${encodeURIComponent(notebookId)}/pages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(opts || {}),
+  });
+  if (!res.ok) throw new Error(`Failed to create page (${res.status})`);
+  return (await res.json()) as PageSummary;
+}
+
+export async function fetchPageApi(pageId: string): Promise<PageDetail> {
+  const res = await fetch(`/api/pages/${encodeURIComponent(pageId)}`);
+  if (!res.ok) throw new Error(`Failed to load page (${res.status})`);
+  return (await res.json()) as PageDetail;
+}
+
+export async function savePageFullApi(
+  pageId: string,
+  payload: {
+    title?: string;
+    bgType: BackgroundType;
+    camera: Camera;
+    elements: BoardElement[];
+    thumbnailSvg?: string;
+  },
+  keepalive = false,
+): Promise<void> {
+  const res = await fetch(`/api/pages/${encodeURIComponent(pageId)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    keepalive,
+  });
+  if (!res.ok) throw new Error(`Save failed (${res.status})`);
+}
+
+export async function patchPageMetaApi(
+  pageId: string,
+  patch: {
+    title?: string;
+    bgType?: BackgroundType;
+    camera?: Camera;
+    pinned?: boolean;
+    thumbnailSvg?: string;
+  },
+  keepalive = false,
+): Promise<void> {
+  const res = await fetch(`/api/pages/${encodeURIComponent(pageId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+    keepalive,
+  });
+  if (!res.ok) throw new Error(`Update failed (${res.status})`);
+}
+
+export async function deletePageApi(pageId: string): Promise<void> {
+  const res = await fetch(`/api/pages/${encodeURIComponent(pageId)}`, { method: 'DELETE' });
+  if (!res.ok) throw new Error(`Delete failed (${res.status})`);
+}
+
+export async function downloadWorkspaceBackup(): Promise<void> {
+  const res = await fetch('/api/backup');
+  if (!res.ok) throw new Error(`Backup failed (${res.status})`);
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `scripta-backup-${new Date().toISOString().slice(0, 10)}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+function escapeXml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+/**
+ * Generates a lightweight, self-contained SVG thumbnail representing the page elements.
+ * Capped at 180 elements so card grids stay instant.
+ */
+export function generatePageThumbnailSvg(elements: BoardElement[]): string {
+  if (elements.length === 0) return '';
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+
+  const expand = (x: number, y: number) => {
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+  };
+
+  const subset = elements.length > 140 ? elements.slice(-140) : elements;
+  for (const el of subset) {
+    if (isShapeElement(el)) {
+      expand(el.x, el.y);
+      expand(el.x + el.w, el.y + el.h);
+    } else if (isConnectorElement(el)) {
+      expand(el.start.x, el.start.y);
+      expand(el.end.x, el.end.y);
+    } else if (el.points.length > 0) {
+      for (const p of el.points) expand(p.x, p.y);
+    }
+  }
+  if (!Number.isFinite(minX)) return '';
+
+  const w = Math.max(1, maxX - minX);
+  const h = Math.max(1, maxY - minY);
+  const pad = Math.max(20, Math.max(w, h) * 0.08);
+  const vx = minX - pad;
+  const vy = minY - pad;
+  const vw = w + pad * 2;
+  const vh = h + pad * 2;
+  const minStroke = Math.max(1.8, Math.max(vw, vh) * 0.0085);
+
+  const parts: string[] = [
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${Math.round(vx)} ${Math.round(vy)} ${Math.round(vw)} ${Math.round(vh)}" preserveAspectRatio="xMidYMid meet">`,
+  ];
+
+  for (const el of subset) {
+    const color = escapeXml(el.color || '#38bdf8');
+    if (isShapeElement(el)) {
+      const sw = Math.max(minStroke, el.strokeWidth);
+      const fill = el.fill ? escapeXml(el.fill) : 'none';
+      if (el.shape === 'ellipse') {
+        parts.push(
+          `<ellipse cx="${Math.round(el.x + el.w / 2)}" cy="${Math.round(el.y + el.h / 2)}" rx="${Math.round(Math.max(1, el.w / 2))}" ry="${Math.round(Math.max(1, el.h / 2))}" fill="${fill}" stroke="${color}" stroke-width="${sw.toFixed(1)}"/>`,
+        );
+      } else if (el.shape === 'diamond') {
+        const cx = Math.round(el.x + el.w / 2);
+        const cy = Math.round(el.y + el.h / 2);
+        parts.push(
+          `<polygon points="${cx},${Math.round(el.y)} ${Math.round(el.x + el.w)},${cy} ${cx},${Math.round(el.y + el.h)} ${Math.round(el.x)},${cy}" fill="${fill}" stroke="${color}" stroke-width="${sw.toFixed(1)}" stroke-linejoin="round"/>`,
+        );
+      } else {
+        const r = Math.round(Math.min(8, el.w * 0.2, el.h * 0.2));
+        parts.push(
+          `<rect x="${Math.round(el.x)}" y="${Math.round(el.y)}" width="${Math.round(el.w)}" height="${Math.round(el.h)}" rx="${r}" fill="${fill}" stroke="${color}" stroke-width="${sw.toFixed(1)}"/>`,
+        );
+      }
+    } else if (isConnectorElement(el)) {
+      const sw = Math.max(minStroke, el.strokeWidth);
+      parts.push(
+        `<line x1="${Math.round(el.start.x)}" y1="${Math.round(el.start.y)}" x2="${Math.round(el.end.x)}" y2="${Math.round(el.end.y)}" stroke="${color}" stroke-width="${sw.toFixed(1)}" stroke-linecap="round"/>`,
+      );
+    } else if (el.points.length === 1) {
+      const p = el.points[0];
+      const r = Math.max(minStroke * 0.8, el.baseWidth * 0.6);
+      parts.push(`<circle cx="${Math.round(p.x)}" cy="${Math.round(p.y)}" r="${r.toFixed(1)}" fill="${color}"/>`);
+    } else if (el.points.length > 1) {
+      const isHL = el.tool === 'highlighter';
+      const sw = isHL ? Math.max(minStroke * 2.2, el.baseWidth * 2.5) : Math.max(minStroke, el.baseWidth);
+      const step = el.points.length > 10 ? Math.max(1, Math.floor(el.points.length / 8)) : 1;
+      const pts: string[] = [];
+      for (let i = 0; i < el.points.length; i += step) {
+        pts.push(`${Math.round(el.points[i].x)},${Math.round(el.points[i].y)}`);
+      }
+      const last = el.points[el.points.length - 1];
+      pts.push(`${Math.round(last.x)},${Math.round(last.y)}`);
+      parts.push(
+        `<polyline fill="none" stroke="${color}" stroke-width="${sw.toFixed(1)}" stroke-linecap="round" stroke-linejoin="round"${isHL ? ' opacity="0.45"' : ''} points="${pts.join(' ')}"/>`,
+      );
+    }
+  }
+  parts.push('</svg>');
+  return parts.join('');
+}
+
+// Per-page offline draft helpers
+const DRAFT_PREFIX = 'scripta:draft:';
+
+export interface PageDraft {
+  pageId: string;
+  bgType: BackgroundType;
+  camera: Camera;
+  elements: BoardElement[];
+  savedAt: number;
+}
+
+export function savePageDraftLocal(draft: PageDraft): void {
+  try {
+    localStorage.setItem(`${DRAFT_PREFIX}${draft.pageId}`, JSON.stringify(draft));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+export function loadPageDraftLocal(pageId: string): PageDraft | null {
+  try {
+    const raw = localStorage.getItem(`${DRAFT_PREFIX}${pageId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PageDraft;
+    if (parsed && Array.isArray(parsed.elements) && typeof parsed.savedAt === 'number') {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearPageDraftLocal(pageId: string): void {
+  try {
+    localStorage.removeItem(`${DRAFT_PREFIX}${pageId}`);
+  } catch {
+    // Ignore
+  }
+}

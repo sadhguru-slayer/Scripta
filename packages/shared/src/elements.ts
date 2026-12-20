@@ -11,6 +11,7 @@ import type {
   Bounds,
   ConnectorElement,
   ElementBinding,
+  PaperTheme,
   Point2D,
   Rect,
   ShapeElement,
@@ -441,7 +442,11 @@ export function getConnectorMidpoint(
   };
 }
 
-export function renderShapeElement(ctx: CanvasRenderingContext2D, shape: ShapeElement): void {
+export function renderShapeElement(
+  ctx: CanvasRenderingContext2D,
+  shape: ShapeElement,
+  theme: PaperTheme = 'dark',
+): void {
   const { x, y, w, h, color, strokeWidth, strokeStyle, fill, label } = shape;
   if (w < 0.5 && h < 0.5) return;
 
@@ -482,7 +487,7 @@ export function renderShapeElement(ctx: CanvasRenderingContext2D, shape: ShapeEl
   if (label && label.trim().length > 0) {
     const fontSize = Math.max(12, Math.min(20, Math.round(Math.min(w, h) * 0.24)));
     ctx.font = `500 ${fontSize}px system-ui, -apple-system, sans-serif`;
-    ctx.fillStyle = '#f8fafc';
+    ctx.fillStyle = theme === 'light' ? '#0f172a' : '#f8fafc';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     const lines = label.split('\n');
@@ -501,6 +506,7 @@ export function renderConnectorElement(
   ctx: CanvasRenderingContext2D,
   conn: ConnectorElement,
   elementsById?: Map<string, BoardElement>,
+  theme: PaperTheme = 'dark',
 ): void {
   const { start, end } = elementsById
     ? resolveConnectorEndpoints(conn, elementsById)
@@ -580,7 +586,7 @@ export function renderConnectorElement(
     const padX = 7;
     const boxW = metrics.width + padX * 2;
     const boxH = 22;
-    ctx.fillStyle = 'rgba(6, 9, 15, 0.9)';
+    ctx.fillStyle = theme === 'light' ? 'rgba(247, 244, 235, 0.94)' : 'rgba(6, 9, 15, 0.9)';
     if (typeof ctx.roundRect === 'function') {
       ctx.beginPath();
       ctx.roundRect(mid.x - boxW / 2, mid.y - boxH / 2, boxW, boxH, 6);
@@ -588,7 +594,7 @@ export function renderConnectorElement(
     } else {
       ctx.fillRect(mid.x - boxW / 2, mid.y - boxH / 2, boxW, boxH);
     }
-    ctx.fillStyle = '#f8fafc';
+    ctx.fillStyle = theme === 'light' ? '#0f172a' : '#f8fafc';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(text, mid.x, mid.y);
@@ -602,13 +608,14 @@ export function renderBoardElement(
   el: BoardElement,
   elementsById?: Map<string, BoardElement>,
   strokePathCache?: WeakMap<Stroke, Path2D>,
+  theme: PaperTheme = 'dark',
 ): void {
   if (isShapeElement(el)) {
-    renderShapeElement(ctx, el);
+    renderShapeElement(ctx, el, theme);
     return;
   }
   if (isConnectorElement(el)) {
-    renderConnectorElement(ctx, el, elementsById);
+    renderConnectorElement(ctx, el, elementsById, theme);
     return;
   }
   const cachedPath = strokePathCache ? (strokePathCache.get(el) ?? null) : null;
