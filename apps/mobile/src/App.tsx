@@ -115,8 +115,9 @@ export default function App() {
     w: typeof window !== 'undefined' ? window.innerWidth  : 390,
     h: typeof window !== 'undefined' ? window.innerHeight : 844,
   }));
-  /** Reflects the cursor mode reported by the desktop via desktop.cursor. */
+  /** Reflects the cursor mode & optional sub-action reported by the desktop via desktop.cursor. */
   const [cursorMode, setCursorMode] = useState<'draw' | 'move'>('draw');
+  const [cursorAction, setCursorAction] = useState<'move' | 'drag' | 'resize' | undefined>(undefined);
   const [undoFlash,  setUndoFlash]  = useState(false);
   const [toolState,  setToolState]  = useState<{
     tool: ToolType;
@@ -312,6 +313,7 @@ export default function App() {
       if (msg.type === 'desktop.cursor') {
         cursorModeRef.current = msg.payload.mode;
         setCursorMode(msg.payload.mode);
+        setCursorAction(msg.payload.action);
         if (msg.payload.mode === 'move' && activePreviewRef.current) {
           activePreviewRef.current = null;
           previewSmoothRef.current = null;
@@ -970,10 +972,12 @@ export default function App() {
       >
         <span style={{
           width: 6, height: 6, borderRadius: '50%',
-          background: status === 'connected' ? (isMove ? '#38bdf8' : '#10b981') : '#fbbf24',
+          background: status === 'connected'
+            ? (cursorAction === 'drag' ? '#fbbf24' : isMove ? '#38bdf8' : '#10b981')
+            : '#fbbf24',
         }} />
         <span>
-          {effectiveHorizontal ? 'HORIZONTAL' : 'VERTICAL'} · {isMove ? 'MOVE' : toolState.tool.toUpperCase()}
+          {effectiveHorizontal ? 'HORIZONTAL' : 'VERTICAL'} · {isMove ? (cursorAction === 'resize' ? 'RESIZE' : cursorAction === 'drag' ? 'DRAG' : 'MOVE') : toolState.tool.toUpperCase()}
         </span>
       </div>
 
@@ -1067,6 +1071,17 @@ export default function App() {
               })}
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+              <button
+                onClick={() => {
+                  setToolState((prev) => ({ ...prev, tool: 'select' }));
+                  sendMsg('mobile.style', { tool: 'select' });
+                }}
+                aria-label="Select"
+                title="Select / Resize"
+                style={compactToggleBtn(toolState.tool === 'select')}
+              >
+                <SelectIcon size={13} />
+              </button>
               <button
                 onClick={() => {
                   setToolState((prev) => ({ ...prev, tool: 'pen' }));
@@ -1222,6 +1237,14 @@ function compactGridBtn(active: boolean): React.CSSProperties {
     justifyContent: 'center',
     gap: 3,
   };
+}
+
+function SelectIcon({ size }: { size: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="m3 3 7.07 16.97 2.51-7.39 7.39-2.51L3 3z" />
+    </svg>
+  );
 }
 
 function EraserIcon({ size }: { size: number }) {

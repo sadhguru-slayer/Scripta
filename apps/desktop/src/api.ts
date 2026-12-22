@@ -233,20 +233,47 @@ export function generatePageThumbnailSvg(elements: BoardElement[]): string {
     if (isShapeElement(el)) {
       const sw = Math.max(minStroke, el.strokeWidth);
       const fill = el.fill ? escapeXml(el.fill) : 'none';
+      const cx = Math.round(el.x + el.w / 2);
+      const cy = Math.round(el.y + el.h / 2);
+      const rot = el.rotation ? ` transform="rotate(${((el.rotation * 180) / Math.PI).toFixed(1)} ${cx} ${cy})"` : '';
       if (el.shape === 'ellipse') {
         parts.push(
-          `<ellipse cx="${Math.round(el.x + el.w / 2)}" cy="${Math.round(el.y + el.h / 2)}" rx="${Math.round(Math.max(1, el.w / 2))}" ry="${Math.round(Math.max(1, el.h / 2))}" fill="${fill}" stroke="${color}" stroke-width="${sw.toFixed(1)}"/>`,
+          `<ellipse cx="${cx}" cy="${cy}" rx="${Math.round(Math.max(1, el.w / 2))}" ry="${Math.round(Math.max(1, el.h / 2))}" fill="${fill}" stroke="${color}" stroke-width="${sw.toFixed(1)}"${rot}/>`,
         );
       } else if (el.shape === 'diamond') {
-        const cx = Math.round(el.x + el.w / 2);
-        const cy = Math.round(el.y + el.h / 2);
         parts.push(
-          `<polygon points="${cx},${Math.round(el.y)} ${Math.round(el.x + el.w)},${cy} ${cx},${Math.round(el.y + el.h)} ${Math.round(el.x)},${cy}" fill="${fill}" stroke="${color}" stroke-width="${sw.toFixed(1)}" stroke-linejoin="round"/>`,
+          `<polygon points="${cx},${Math.round(el.y)} ${Math.round(el.x + el.w)},${cy} ${cx},${Math.round(el.y + el.h)} ${Math.round(el.x)},${cy}" fill="${fill}" stroke="${color}" stroke-width="${sw.toFixed(1)}" stroke-linejoin="round"${rot}/>`,
+        );
+      } else if (el.shape === 'triangle') {
+        parts.push(
+          `<polygon points="${cx},${Math.round(el.y)} ${Math.round(el.x + el.w)},${Math.round(el.y + el.h)} ${Math.round(el.x)},${Math.round(el.y + el.h)}" fill="${fill}" stroke="${color}" stroke-width="${sw.toFixed(1)}" stroke-linejoin="round"${rot}/>`,
+        );
+      } else if (el.shape === 'parallelogram') {
+        const skew = Math.round(Math.min(el.w * 0.22, el.h * 0.35));
+        parts.push(
+          `<polygon points="${Math.round(el.x + skew)},${Math.round(el.y)} ${Math.round(el.x + el.w)},${Math.round(el.y)} ${Math.round(el.x + el.w - skew)},${Math.round(el.y + el.h)} ${Math.round(el.x)},${Math.round(el.y + el.h)}" fill="${fill}" stroke="${color}" stroke-width="${sw.toFixed(1)}" stroke-linejoin="round"${rot}/>`,
+        );
+      } else if (el.shape === 'hexagon') {
+        const inset = Math.round(Math.min(el.w * 0.24, el.h * 0.45));
+        parts.push(
+          `<polygon points="${Math.round(el.x + inset)},${Math.round(el.y)} ${Math.round(el.x + el.w - inset)},${Math.round(el.y)} ${Math.round(el.x + el.w)},${cy} ${Math.round(el.x + el.w - inset)},${Math.round(el.y + el.h)} ${Math.round(el.x + inset)},${Math.round(el.y + el.h)} ${Math.round(el.x)},${cy}" fill="${fill}" stroke="${color}" stroke-width="${sw.toFixed(1)}" stroke-linejoin="round"${rot}/>`,
+        );
+      } else if (el.shape === 'pill') {
+        const r = Math.round(Math.min(el.w / 2, el.h / 2));
+        parts.push(
+          `<rect x="${Math.round(el.x)}" y="${Math.round(el.y)}" width="${Math.round(el.w)}" height="${Math.round(el.h)}" rx="${r}" fill="${fill}" stroke="${color}" stroke-width="${sw.toFixed(1)}"${rot}/>`,
+        );
+      } else if (el.shape === 'cylinder') {
+        const ry = Math.round(Math.min(el.h * 0.16, 20, el.w * 0.25));
+        const rx = Math.round(Math.max(1, el.w / 2));
+        parts.push(
+          `<g${rot}><rect x="${Math.round(el.x)}" y="${Math.round(el.y + ry)}" width="${Math.round(el.w)}" height="${Math.round(Math.max(1, el.h - ry * 2))}" fill="${fill}" stroke="${color}" stroke-width="${sw.toFixed(1)}"/><ellipse cx="${cx}" cy="${Math.round(el.y + ry)}" rx="${rx}" ry="${ry}" fill="${fill}" stroke="${color}" stroke-width="${sw.toFixed(1)}"/></g>`,
         );
       } else {
-        const r = Math.round(Math.min(8, el.w * 0.2, el.h * 0.2));
+        const defaultR = Math.min(10, el.w * 0.2, el.h * 0.2);
+        const r = Math.round(el.cornerRadius !== undefined ? el.cornerRadius : defaultR);
         parts.push(
-          `<rect x="${Math.round(el.x)}" y="${Math.round(el.y)}" width="${Math.round(el.w)}" height="${Math.round(el.h)}" rx="${r}" fill="${fill}" stroke="${color}" stroke-width="${sw.toFixed(1)}"/>`,
+          `<rect x="${Math.round(el.x)}" y="${Math.round(el.y)}" width="${Math.round(el.w)}" height="${Math.round(el.h)}" rx="${r}" fill="${fill}" stroke="${color}" stroke-width="${sw.toFixed(1)}"${rot}/>`,
         );
       }
     } else if (isConnectorElement(el)) {

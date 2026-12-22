@@ -331,10 +331,59 @@ textarea {
   left: 50%;
   transform: translateX(-50%);
   z-index: 28;
+  max-width: calc(100vw - 24px);
+  overflow-x: auto;
+}
+
+.sc-shapes-popover {
+  position: fixed;
+  top: 62px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 45;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(68px, 1fr));
+  gap: 6px;
+  padding: 8px;
+  background: rgba(15, 23, 42, 0.96);
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  border-radius: 13px;
+  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.52);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+.sc-shape-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 8px 6px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: rgba(30, 41, 59, 0.55);
+  color: #cbd5e1;
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.sc-shape-tile:hover {
+  background: rgba(51, 65, 85, 0.72);
+  color: #f8fafc;
+}
+
+.sc-shape-tile[data-active='true'] {
+  background: rgba(2, 132, 199, 0.24);
+  border-color: rgba(56, 189, 248, 0.65);
+  color: #e0f2fe;
 }
 
 @media (max-width: 1120px) {
-  .sc-subbar {
+  .sc-subbar,
+  .sc-shapes-popover {
     top: 108px;
   }
 }

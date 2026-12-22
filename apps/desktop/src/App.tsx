@@ -11,6 +11,7 @@ import {
   computeEdgeScrollVelocity,
   computeFitCamera,
   computeShapeBounds,
+  computeSnapGuides,
   computeWritingWindow,
   createOneEuroState,
   elementIntersectsBounds,
@@ -18,13 +19,18 @@ import {
   findSnapAnchor,
   getConnectorMidpoint,
   getShapeAnchors,
+  getShapeCenter,
+  getShapeHandles,
+  hitShapeHandle,
   hitTestElement,
   isConnectorElement,
   isShapeElement,
+  isShapeKind,
   isStrokeElement,
   normDeltaToWorld,
   normalizeRect,
   renderBoardElement,
+  resizeShapeByDelta,
   resolveConnectorEndpoints,
   screenToWorld,
   snapLineEnd,
@@ -32,6 +38,7 @@ import {
   syncBoundConnectors,
   translateElement,
   windowNormToWorld,
+  type AlignmentGuide,
   type BackgroundType,
   type BoardElement,
   type Camera,
@@ -41,6 +48,7 @@ import {
   type ElementBinding,
   type OneEuroState,
   type Point2D,
+  type ResizeHandle,
   type ScriptaWsMessage,
   type ShapeElement,
   type ShapeKind,
@@ -53,20 +61,30 @@ import { CommandHistory, type ElementPatch, type ErasedEntry } from './history';
 import {
   ArrowSvg,
   BgSvg,
+  BringForwardSvg,
   ClearSvg,
+  CylinderSvg,
   DiamondSvg,
   DownloadSvg,
+  DuplicateSvg,
   EllipseSvg,
   EraserSvg,
   HelpSvg,
+  HexagonSvg,
   HighlighterSvg,
   LineSvg,
   PaperThemeSvg,
+  ParallelogramSvg,
   PenSvg,
+  PillSvg,
   RectSvg,
   RedoSvg,
   SelectSvg,
+  SendBackwardSvg,
   SettingsSvg,
+  ShapesMoreSvg,
+  StrokeStyleIcon,
+  TriangleSvg,
   UndoSvg,
 } from './icons';
 import { TutorialModal } from './TutorialModal';
@@ -148,8 +166,6 @@ interface PairingState {
   mobileUrl: string;
 }
 
-type ResizeCorner = 'nw' | 'ne' | 'sw' | 'se';
-
 type SelectDragState =
   | {
       mode: 'move';
@@ -160,8 +176,17 @@ type SelectDragState =
   | {
       mode: 'resize';
       elementId: string;
-      corner: ResizeCorner;
+      handle: ResizeHandle;
       origShape: ShapeElement;
+      startWorld: Point2D;
+      snapshots: Map<string, BoardElement>;
+    }
+  | {
+      mode: 'rotate';
+      elementId: string;
+      origShape: ShapeElement;
+      startAngle: number;
+      origRotation: number;
       snapshots: Map<string, BoardElement>;
     }
   | {
@@ -169,6 +194,44 @@ type SelectDragState =
       elementId: string;
       which: 'start' | 'end';
       origConn: ConnectorElement;
+    };
+
+type RemoteDragState =
+  | {
+      kind: 'move';
+      strokeId: string;
+      elementId: string;
+      orig: BoardElement;
+      snapshots: Map<string, BoardElement>;
+      dx: number;
+      dy: number;
+    }
+  | {
+      kind: 'resize';
+      strokeId: string;
+      elementId: string;
+      handle: ResizeHandle;
+      origShape: ShapeElement;
+      snapshots: Map<string, BoardElement>;
+      dx: number;
+      dy: number;
+    }
+  | {
+      kind: 'rotate';
+      strokeId: string;
+      elementId: string;
+      origShape: ShapeElement;
+      snapshots: Map<string, BoardElement>;
+      origRotation: number;
+      startAngle: number;
+    }
+  | {
+      kind: 'endpoint';
+      strokeId: string;
+      elementId: string;
+      which: 'start' | 'end';
+      origConn: ConnectorElement;
+      curPt: Point2D;
     };
 
 interface PreviewShapeDraft {
@@ -179,6 +242,7 @@ interface PreviewShapeDraft {
   color: string;
   strokeWidth: number;
   strokeStyle: StrokeStyle;
+  cornerRadius?: number;
   fill?: string;
 }
 
@@ -198,12 +262,56 @@ interface PreviewConnectorDraft {
 type ActiveDraft = PreviewShapeDraft | PreviewConnectorDraft;
 
 function isShapeTool(t: ToolType): t is ShapeKind {
-  return t === 'rect' || t === 'ellipse' || t === 'diamond';
+  return isShapeKind(t);
 }
 
 function isConnectorTool(t: ToolType): t is 'line' | 'arrow' {
   return t === 'line' || t === 'arrow';
 }
+
+function cursorForHandle(handle: ResizeHandle | 'rotate', rotation = 0): string {
+  if (handle === 'rotate') return 'grab';
+  const baseAngles: Record<ResizeHandle, number> = {
+    e: 0, se: 45, s: 90, sw: 135, w: 180, nw: 225, n: 270, ne: 315,
+  };
+  const deg = ((baseAngles[handle] + (rotation * 180) / Math.PI) % 180 + 180) % 180;
+  if (deg < 22.5 || deg >= 157.5) return 'ew-resize';
+  if (deg < 67.5) return 'nwse-resize';
+  if (deg < 112.5) return 'ns-resize';
+  return 'nesw-resize';
+}
+
+function collectElementSnapshots(elements: BoardElement[], target: BoardElement): Map<string, BoardElement> {
+  const snaps = new Map<string, BoardElement>([[target.id, target]]);
+  if (isShapeElement(target)) {
+    for (const el of elements) {
+      if (isConnectorElement(el) && (el.startBinding?.elementId === target.id || el.endBinding?.elementId === target.id)) {
+        snaps.set(el.id, el);
+      }
+    }
+  }
+  return snaps;
+}
+
+const SHAPE_LABELS: Record<ShapeKind, string> = {
+  rect: 'Rect',
+  ellipse: 'Ellipse',
+  diamond: 'Diamond',
+  triangle: 'Triangle',
+  parallelogram: 'I/O',
+  pill: 'Pill',
+  hexagon: 'Hexagon',
+  cylinder: 'DB',
+};
+
+const LIGHT_SHAPE_FILLS: { label: string; value: string | undefined; swatch: string }[] = [
+  { label: 'None',  value: undefined,                  swatch: 'transparent' },
+  { label: 'Paper', value: 'rgba(255, 255, 255, 0.9)', swatch: '#ffffff' },
+  { label: 'Blue',  value: 'rgba(2, 132, 199, 0.14)',  swatch: '#0284c7' },
+  { label: 'Green', value: 'rgba(5, 150, 105, 0.14)',  swatch: '#059669' },
+  { label: 'Amber', value: 'rgba(217, 119, 6, 0.14)',  swatch: '#d97706' },
+  { label: 'Rose',  value: 'rgba(225, 29, 72, 0.14)',  swatch: '#e11d48' },
+];
 
 export default function App() {
   // ── Canvas refs ──────────────────────────────────────────────────────────
@@ -226,6 +334,10 @@ export default function App() {
   // Selection / editing refs
   const selectedIdRef      = useRef<string | null>(null);
   const selectDragRef      = useRef<SelectDragState | null>(null);
+  const hoveredHandleRef   = useRef<ResizeHandle | 'rotate' | 'start' | 'end' | null>(null);
+  const hoveredElIdRef     = useRef<string | null>(null);
+  const alignmentGuidesRef = useRef<AlignmentGuide[]>([]);
+  const sizeBadgeRef       = useRef<{ x: number; y: number; text: string } | null>(null);
   const snapPreviewRef     = useRef<{
     shape: ShapeElement;
     activeAnchor?: ElementBinding;
@@ -288,14 +400,7 @@ export default function App() {
   const spaceHeldRef       = useRef(false);
   const panningRef         = useRef<{ startX: number; startY: number; camX: number; camY: number } | null>(null);
   const lastMouseClientRef = useRef<Point2D | null>(null);
-  const remoteDragRef      = useRef<{
-    strokeId: string;
-    elementId: string;
-    orig: BoardElement;
-    snapshots: Map<string, BoardElement>;
-    dx: number;
-    dy: number;
-  } | null>(null);
+  const remoteDragRef      = useRef<RemoteDragState | null>(null);
 
   // WebSocket
   const wsRef = useRef<WebSocket | null>(null);
@@ -306,16 +411,21 @@ export default function App() {
   const [width,          setWidth]          = useState<number>(WIDTHS[1]);
   const [strokeStyle,    setStrokeStyle]    = useState<StrokeStyle>('solid');
   const [shapeFill,      setShapeFill]      = useState<string | undefined>(SHAPE_FILLS[1].value);
+  const [cornerRadius,   setCornerRadius]   = useState<number>(10);
   const [connRouting,    setConnRouting]    = useState<ConnectorRouting>('straight');
   const [bgType,         setBgType]         = useState<BackgroundType>('dots');
   const [selectedId,     setSelectedId]     = useState<string | null>(null);
+  const [uiTick,         setUiTick]         = useState<number>(0);
   const [editingElId,    setEditingElId]    = useState<string | null>(null);
   const [labelInput,     setLabelInput]     = useState<string>('');
   const [canUndo,        setCanUndo]        = useState(false);
   const [canRedo,        setCanRedo]        = useState(false);
   const [zoomPct,        setZoomPct]        = useState(100);
   const [modHeld,        setModHeld]        = useState(false);
+  const [altHeld,        setAltHeld]        = useState(false);
   const [spaceHeld,      setSpaceHeld]      = useState(false);
+  const [hoverCursor,    setHoverCursor]    = useState<string | null>(null);
+  const [showShapesMenu, setShowShapesMenu] = useState(false);
   const [phoneConnected, setPhoneConnected] = useState(false);
   const [connectedDevices, setConnectedDevices] = useState<ConnectedDevice[]>([]);
   const [pendingDevice, setPendingDevice] = useState<{ deviceId: string; deviceName: string } | null>(null);
@@ -362,6 +472,7 @@ export default function App() {
   const widthRef           = useRef(width);
   const strokeStyleRef     = useRef<StrokeStyle>(strokeStyle);
   const shapeFillRef       = useRef<string | undefined>(shapeFill);
+  const cornerRadiusRef    = useRef<number>(cornerRadius);
   const connRoutingRef     = useRef(connRouting);
   const bgTypeRef          = useRef<BackgroundType>(bgType);
   const editingElIdRef     = useRef(editingElId);
@@ -377,6 +488,7 @@ export default function App() {
   widthRef.current          = width;
   strokeStyleRef.current    = strokeStyle;
   shapeFillRef.current      = shapeFill;
+  cornerRadiusRef.current   = cornerRadius;
   connRoutingRef.current    = connRouting;
   bgTypeRef.current         = bgType;
   editingElIdRef.current    = editingElId;
@@ -394,6 +506,7 @@ export default function App() {
   const syncHistoryFlags = useCallback(() => {
     setCanUndo(historyRef.current.canUndo);
     setCanRedo(historyRef.current.canRedo);
+    setUiTick((t) => t + 1);
   }, []);
 
   const updateSettings = useCallback((next: AppSettings) => {
@@ -848,6 +961,7 @@ export default function App() {
           color: draft.color,
           strokeWidth: draft.strokeWidth,
           strokeStyle: draft.strokeStyle,
+          cornerRadius: draft.cornerRadius,
           fill: draft.fill,
           bounds: computeShapeBounds(r),
           createdAt: 0,
@@ -885,6 +999,28 @@ export default function App() {
     for (const s of activeRemoteRef.current.values()) renderBoardElement(ctx, s, byId);
     for (const d of activeRemoteDraftRef.current.values()) renderDraft(ctx, d, byId);
 
+    // ── Smart alignment guides (moving/resizing shapes) ───────────────────
+    const guides = alignmentGuidesRef.current;
+    if (guides.length > 0) {
+      ctx.save();
+      ctx.strokeStyle = '#f43f5e';
+      ctx.lineWidth = 1.25 / cam.zoom;
+      ctx.setLineDash([4 / cam.zoom, 4 / cam.zoom]);
+      for (const g of guides) {
+        ctx.beginPath();
+        if (g.axis === 'x') {
+          ctx.moveTo(g.pos, g.from);
+          ctx.lineTo(g.pos, g.to);
+        } else {
+          ctx.moveTo(g.from, g.pos);
+          ctx.lineTo(g.to, g.pos);
+        }
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
     // ── Magnetic anchor port preview (when drawing/rebinding connectors) ──
     const snapPreview = snapPreviewRef.current;
     if (snapPreview) {
@@ -904,32 +1040,119 @@ export default function App() {
       ctx.restore();
     }
 
-    // ── Selection bounding box + resize / endpoint handles ────────────────
+    // ── Hover outline on unselected element in Select mode ────────────────
+    const hoverId = hoveredElIdRef.current;
     const selId = selectedIdRef.current;
+    if (hoverId && hoverId !== selId && toolRef.current === 'select' && !selectDragRef.current) {
+      const hovered = byId.get(hoverId);
+      if (hovered) {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.5)';
+        ctx.lineWidth = 1.25 / cam.zoom;
+        if (isShapeElement(hovered) && hovered.rotation) {
+          const c = getShapeCenter(hovered);
+          ctx.translate(c.x, c.y);
+          ctx.rotate(hovered.rotation);
+          ctx.translate(-c.x, -c.y);
+          const pad = 4 / cam.zoom;
+          ctx.strokeRect(hovered.x - pad, hovered.y - pad, hovered.w + pad * 2, hovered.h + pad * 2);
+        } else {
+          const b = hovered.bounds;
+          const pad = 4 / cam.zoom;
+          ctx.strokeRect(b.minX - pad, b.minY - pad, b.maxX - b.minX + pad * 2, b.maxY - b.minY + pad * 2);
+        }
+        ctx.restore();
+      }
+    }
+
+    // ── Selection bounding box + 8 resize / rotate / endpoint handles ─────
     if (selId) {
       const sel = byId.get(selId);
       if (sel) {
         const lw = 1.5 / cam.zoom;
         const handleSize = 8 / cam.zoom;
+        const hotHandle = hoveredHandleRef.current;
         ctx.save();
         if (isConnectorElement(sel)) {
           const { start, end } = resolveConnectorEndpoints(sel, byId);
-          for (const [pt, bound] of [
-            [start, Boolean(sel.startBinding)],
-            [end, Boolean(sel.endBinding)],
+          for (const [which, pt, bound] of [
+            ['start', start, Boolean(sel.startBinding)],
+            ['end', end, Boolean(sel.endBinding)],
           ] as const) {
+            const isHot = hotHandle === which;
+            const r = isHot ? handleSize * 0.9 : handleSize * 0.65;
             ctx.beginPath();
-            ctx.arc(pt.x, pt.y, handleSize * 0.65, 0, Math.PI * 2);
-            ctx.fillStyle = bound ? '#38bdf8' : '#f8fafc';
+            ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
+            ctx.fillStyle = isHot ? '#38bdf8' : bound ? '#38bdf8' : '#f8fafc';
             ctx.fill();
-            ctx.strokeStyle = '#0f172a';
+            ctx.strokeStyle = isHot ? '#f8fafc' : '#0f172a';
             ctx.lineWidth = lw;
             ctx.stroke();
+          }
+        } else if (isShapeElement(sel)) {
+          const pad = 6 / cam.zoom;
+          const c = getShapeCenter(sel);
+          const rot = sel.rotation ?? 0;
+
+          ctx.save();
+          if (rot) {
+            ctx.translate(c.x, c.y);
+            ctx.rotate(rot);
+            ctx.translate(-c.x, -c.y);
+          }
+          ctx.strokeStyle = altHeldRef.current ? '#fbbf24' : '#38bdf8';
+          ctx.lineWidth = lw;
+          ctx.setLineDash([4 / cam.zoom, 4 / cam.zoom]);
+          ctx.strokeRect(
+            sel.x - pad,
+            sel.y - pad,
+            sel.w + pad * 2,
+            sel.h + pad * 2,
+          );
+          ctx.setLineDash([]);
+
+          // Rotation stalk line from top edge center
+          ctx.beginPath();
+          ctx.moveTo(sel.x + sel.w / 2, sel.y - pad);
+          ctx.lineTo(sel.x + sel.w / 2, sel.y - pad - 24 / cam.zoom);
+          ctx.strokeStyle = 'rgba(56, 189, 248, 0.7)';
+          ctx.stroke();
+          ctx.restore();
+
+          // Render all 8 resize handles + rotation knob in rotated world space
+          const handles = getShapeHandles(sel, cam.zoom);
+          for (const hp of handles) {
+            const isHot = hotHandle === hp.handle;
+            const accent = isHot ? '#f8fafc' : '#38bdf8';
+            ctx.beginPath();
+            if (hp.handle === 'rotate') {
+              const r = isHot ? handleSize * 0.78 : handleSize * 0.56;
+              ctx.arc(hp.pt.x, hp.pt.y, r, 0, Math.PI * 2);
+              ctx.fillStyle = isHot ? '#38bdf8' : '#0f172a';
+              ctx.strokeStyle = accent;
+              ctx.lineWidth = lw;
+              ctx.fill();
+              ctx.stroke();
+            } else {
+              const s = isHot ? handleSize * 1.35 : handleSize;
+              const isEdge = hp.handle.length === 1;
+              ctx.fillStyle = isHot ? '#38bdf8' : '#0f172a';
+              ctx.strokeStyle = accent;
+              ctx.lineWidth = lw;
+              if (isEdge) {
+                ctx.arc(hp.pt.x, hp.pt.y, s * 0.48, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.stroke();
+              } else {
+                ctx.fillRect(hp.pt.x - s / 2, hp.pt.y - s / 2, s, s);
+                ctx.strokeRect(hp.pt.x - s / 2, hp.pt.y - s / 2, s, s);
+              }
+            }
           }
         } else {
           const b = sel.bounds;
           const pad = 6 / cam.zoom;
-          ctx.strokeStyle = '#38bdf8';
+          ctx.strokeStyle = altHeldRef.current ? '#fbbf24' : '#38bdf8';
           ctx.lineWidth = lw;
           ctx.setLineDash([4 / cam.zoom, 4 / cam.zoom]);
           ctx.strokeRect(
@@ -939,24 +1162,40 @@ export default function App() {
             b.maxY - b.minY + pad * 2,
           );
           ctx.setLineDash([]);
-
-          if (isShapeElement(sel)) {
-            const corners = [
-              { x: b.minX - pad, y: b.minY - pad },
-              { x: b.maxX + pad, y: b.minY - pad },
-              { x: b.minX - pad, y: b.maxY + pad },
-              { x: b.maxX + pad, y: b.maxY + pad },
-            ];
-            for (const c of corners) {
-              ctx.fillStyle = '#0f172a';
-              ctx.strokeStyle = '#38bdf8';
-              ctx.fillRect(c.x - handleSize / 2, c.y - handleSize / 2, handleSize, handleSize);
-              ctx.strokeRect(c.x - handleSize / 2, c.y - handleSize / 2, handleSize, handleSize);
-            }
-          }
         }
         ctx.restore();
       }
+    }
+
+    // ── Live dimension / angle badge (drawing, resizing, rotating) ────────
+    const badge = sizeBadgeRef.current;
+    if (badge) {
+      ctx.save();
+      const fontPx = 11 / cam.zoom;
+      ctx.font = `600 ${fontPx}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+      const metrics = ctx.measureText(badge.text);
+      const padX = 7 / cam.zoom;
+      const boxW = metrics.width + padX * 2;
+      const boxH = 20 / cam.zoom;
+      const bx = badge.x - boxW / 2;
+      const by = badge.y + 12 / cam.zoom;
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.6)';
+      ctx.lineWidth = 1 / cam.zoom;
+      if (typeof ctx.roundRect === 'function') {
+        ctx.beginPath();
+        ctx.roundRect(bx, by, boxW, boxH, 5 / cam.zoom);
+        ctx.fill();
+        ctx.stroke();
+      } else {
+        ctx.fillRect(bx, by, boxW, boxH);
+        ctx.strokeRect(bx, by, boxW, boxH);
+      }
+      ctx.fillStyle = '#e0f2fe';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(badge.text, badge.x, by + boxH / 2);
+      ctx.restore();
     }
 
     ctx.restore();
@@ -977,14 +1216,16 @@ export default function App() {
     if (!phoneConnectedRef.current) return;
 
     const cam      = cameraRef.current;
+    const isAlt    = altHeldRef.current;
     const isMove   = modHeldRef.current || toolRef.current === 'select';
-    const isEraser = !isMove && toolRef.current === 'eraser';
+    const isHandle = hoveredHandleRef.current !== null;
+    const isEraser = !isMove && !isAlt && toolRef.current === 'eraser';
     const { x, y } = cursorDisplayWorldRef.current;
 
     const penR  = isEraser ? Math.max(widthRef.current * 1.5, 8 / cam.zoom) : widthRef.current / 2;
     const minR  = 4 / cam.zoom;
     const ringR = Math.max(penR, minR);
-    const ringColor = isMove ? '#38bdf8' : isEraser ? '#fb7185' : colorRef.current;
+    const ringColor = isAlt ? '#fbbf24' : isHandle ? '#38bdf8' : isMove ? '#38bdf8' : isEraser ? '#fb7185' : colorRef.current;
 
     const armStart = ringR * 1.25;
     const armEnd   = ringR * 2.5;
@@ -995,7 +1236,7 @@ export default function App() {
     ctx.scale(cam.zoom, cam.zoom);
 
     ctx.lineWidth   = lw;
-    ctx.strokeStyle = isMove ? '#38bdf8' : isEraser ? 'rgba(251,113,133,0.85)' : 'rgba(248,250,252,0.85)';
+    ctx.strokeStyle = isAlt ? '#fbbf24' : isMove ? '#38bdf8' : isEraser ? 'rgba(251,113,133,0.85)' : 'rgba(248,250,252,0.85)';
     ctx.beginPath();
     ctx.moveTo(x - armEnd, y); ctx.lineTo(x - armStart, y);
     ctx.moveTo(x + armStart, y); ctx.lineTo(x + armEnd, y);
@@ -1004,9 +1245,9 @@ export default function App() {
     ctx.stroke();
 
     ctx.beginPath();
-    ctx.arc(x, y, ringR, 0, Math.PI * 2);
+    ctx.arc(x, y, isHandle ? ringR * 1.35 : ringR, 0, Math.PI * 2);
     ctx.strokeStyle = ringColor;
-    ctx.lineWidth   = lw;
+    ctx.lineWidth   = isHandle ? lw * 1.4 : lw;
     ctx.stroke();
 
     ctx.beginPath();
@@ -1443,6 +1684,12 @@ export default function App() {
     remotePrevNormRef.current.clear();
     remoteSmoothNormRef.current.clear();
     remoteLastRawPointRef.current.clear();
+    remoteMoveMetaRef.current.clear();
+    remoteDragRef.current = null;
+    alignmentGuidesRef.current = [];
+    sizeBadgeRef.current = null;
+    hoveredHandleRef.current = null;
+    hoveredElIdRef.current = null;
     selectedIdRef.current = null;
     setSelectedId(null);
     setEditingElId(null);
@@ -1589,7 +1836,8 @@ export default function App() {
   }, [syncHistoryFlags, scheduleRender, scheduleSave]);
 
   const toggleSelectedConnectorRouting = useCallback(() => {
-    const nextRouting: ConnectorRouting = connRoutingRef.current === 'straight' ? 'orthogonal' : 'straight';
+    const order: ConnectorRouting[] = ['straight', 'orthogonal', 'curved'];
+    const nextRouting: ConnectorRouting = order[(order.indexOf(connRoutingRef.current) + 1) % order.length];
     connRoutingRef.current = nextRouting;
     setConnRouting(nextRouting);
 
@@ -1610,6 +1858,191 @@ export default function App() {
     scheduleRender({ static: true, active: true });
     scheduleSave();
   }, [syncHistoryFlags, scheduleRender, scheduleSave]);
+
+  const setSelectedConnectorRouting = useCallback((nextRouting: ConnectorRouting) => {
+    connRoutingRef.current = nextRouting;
+    setConnRouting(nextRouting);
+    const id = selectedIdRef.current;
+    if (!id) return;
+    const idx = elementsRef.current.findIndex((e) => e.id === id);
+    if (idx === -1) return;
+    const prev = elementsRef.current[idx];
+    if (!isConnectorElement(prev) || prev.routing === nextRouting) return;
+    const next: ConnectorElement = {
+      ...prev,
+      routing: nextRouting,
+      bounds: computeConnectorBounds({ ...prev, routing: nextRouting }),
+    };
+    elementsRef.current[idx] = next;
+    historyRef.current.push({ type: 'patch', patches: [{ before: prev, after: next }] });
+    syncHistoryFlags();
+    scheduleRender({ static: true, active: true });
+    scheduleSave();
+  }, [syncHistoryFlags, scheduleRender, scheduleSave]);
+
+  const toggleSelectedConnectorStartArrow = useCallback(() => {
+    const id = selectedIdRef.current;
+    if (!id) return;
+    const idx = elementsRef.current.findIndex((e) => e.id === id);
+    if (idx === -1) return;
+    const prev = elementsRef.current[idx];
+    if (!isConnectorElement(prev)) return;
+    const next: ConnectorElement = {
+      ...prev,
+      variant: 'arrow',
+      startArrow: !prev.startArrow,
+    };
+    elementsRef.current[idx] = next;
+    historyRef.current.push({ type: 'patch', patches: [{ before: prev, after: next }] });
+    syncHistoryFlags();
+    scheduleRender({ static: true, active: true });
+    scheduleSave();
+  }, [syncHistoryFlags, scheduleRender, scheduleSave]);
+
+  const setSelectedShapeKind = useCallback((nextKind: ShapeKind) => {
+    const id = selectedIdRef.current;
+    if (!id) return;
+    const idx = elementsRef.current.findIndex((e) => e.id === id);
+    if (idx === -1) return;
+    const prev = elementsRef.current[idx];
+    if (!isShapeElement(prev) || prev.shape === nextKind) return;
+    const next: ShapeElement = {
+      ...prev,
+      shape: nextKind,
+      bounds: computeShapeBounds({ ...prev, shape: nextKind } as ShapeElement),
+    };
+    elementsRef.current[idx] = next;
+    syncBoundConnectors(elementsRef.current);
+    historyRef.current.push({ type: 'patch', patches: [{ before: prev, after: next }] });
+    syncHistoryFlags();
+    scheduleRender({ static: true, active: true });
+    scheduleSave();
+  }, [syncHistoryFlags, scheduleRender, scheduleSave]);
+
+  const toggleSelectedCornerRadius = useCallback(() => {
+    const nextR = cornerRadiusRef.current > 0 ? 0 : 10;
+    cornerRadiusRef.current = nextR;
+    setCornerRadius(nextR);
+    const id = selectedIdRef.current;
+    if (!id) return;
+    const idx = elementsRef.current.findIndex((e) => e.id === id);
+    if (idx === -1) return;
+    const prev = elementsRef.current[idx];
+    if (!isShapeElement(prev) || prev.shape !== 'rect') return;
+    const elNextR = (prev.cornerRadius ?? 10) > 0 ? 0 : 10;
+    cornerRadiusRef.current = elNextR;
+    setCornerRadius(elNextR);
+    const next: ShapeElement = { ...prev, cornerRadius: elNextR };
+    elementsRef.current[idx] = next;
+    historyRef.current.push({ type: 'patch', patches: [{ before: prev, after: next }] });
+    syncHistoryFlags();
+    scheduleRender({ static: true, active: true });
+    scheduleSave();
+  }, [syncHistoryFlags, scheduleRender, scheduleSave]);
+
+  const applyColor = useCallback((nextColor: string) => {
+    colorRef.current = nextColor;
+    setColor(nextColor);
+    const id = selectedIdRef.current;
+    if (!id) return;
+    const idx = elementsRef.current.findIndex((e) => e.id === id);
+    if (idx === -1) return;
+    const prev = elementsRef.current[idx];
+    if (prev.color === nextColor) return;
+    const next: BoardElement = { ...prev, color: nextColor };
+    elementsRef.current[idx] = next;
+    historyRef.current.push({ type: 'patch', patches: [{ before: prev, after: next }] });
+    syncHistoryFlags();
+    scheduleRender({ static: true, active: true });
+    scheduleSave();
+  }, [syncHistoryFlags, scheduleRender, scheduleSave]);
+
+  const applyWidth = useCallback((nextWidth: number) => {
+    widthRef.current = nextWidth;
+    setWidth(nextWidth);
+    const id = selectedIdRef.current;
+    if (!id) return;
+    const idx = elementsRef.current.findIndex((e) => e.id === id);
+    if (idx === -1) return;
+    const prev = elementsRef.current[idx];
+    if (isStrokeElement(prev)) {
+      if (prev.baseWidth === nextWidth) return;
+      const next: Stroke = { ...prev, baseWidth: nextWidth };
+      elementsRef.current[idx] = next;
+      historyRef.current.push({ type: 'patch', patches: [{ before: prev, after: next }] });
+    } else {
+      const sw = Math.max(2, nextWidth * 0.6);
+      if (prev.strokeWidth === sw) return;
+      const next: BoardElement = { ...prev, strokeWidth: sw };
+      elementsRef.current[idx] = next;
+      historyRef.current.push({ type: 'patch', patches: [{ before: prev, after: next }] });
+    }
+    syncHistoryFlags();
+    scheduleRender({ static: true, active: true });
+    scheduleSave();
+  }, [syncHistoryFlags, scheduleRender, scheduleSave]);
+
+  const duplicateSelected = useCallback(() => {
+    const id = selectedIdRef.current;
+    if (!id) return;
+    const orig = elementsRef.current.find((e) => e.id === id);
+    if (!orig) return;
+    const prefix = isShapeElement(orig) ? 'sh' : isConnectorElement(orig) ? 'cn' : 'd';
+    const newId = `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    let copy = translateElement(orig, 24, 24);
+    if (isConnectorElement(copy)) {
+      copy = { ...copy, id: newId, startBinding: null, endBinding: null, createdAt: Date.now() };
+    } else {
+      copy = { ...copy, id: newId, createdAt: Date.now() };
+    }
+    elementsRef.current.push(copy);
+    historyRef.current.push({ type: 'add', element: copy });
+    selectElement(copy.id);
+    syncHistoryFlags();
+    scheduleRender({ static: true, active: true });
+    scheduleSave();
+  }, [selectElement, syncHistoryFlags, scheduleRender, scheduleSave]);
+
+  const nudgeSelected = useCallback((dx: number, dy: number) => {
+    const id = selectedIdRef.current;
+    if (!id) return;
+    const idx = elementsRef.current.findIndex((e) => e.id === id);
+    if (idx === -1) return;
+    const prev = elementsRef.current[idx];
+    const snaps = collectElementSnapshots(elementsRef.current, prev);
+    let moved = translateElement(prev, dx, dy);
+    if (isConnectorElement(moved)) {
+      moved = { ...moved, startBinding: null, endBinding: null };
+    }
+    elementsRef.current[idx] = moved;
+    syncBoundConnectors(elementsRef.current);
+    const patches: ElementPatch[] = [];
+    for (const [sid, before] of snaps.entries()) {
+      const after = elementsRef.current.find((el) => el.id === sid);
+      if (after && after !== before) patches.push({ before, after });
+    }
+    if (patches.length > 0) {
+      historyRef.current.push({ type: 'patch', patches });
+      syncHistoryFlags();
+      scheduleRender({ static: true, active: true });
+      scheduleSave();
+    }
+  }, [syncHistoryFlags, scheduleRender, scheduleSave]);
+
+  const reorderSelected = useCallback((dir: 'forward' | 'backward') => {
+    const id = selectedIdRef.current;
+    if (!id) return;
+    const els = elementsRef.current;
+    const idx = els.findIndex((e) => e.id === id);
+    if (idx === -1) return;
+    const targetIdx = dir === 'forward' ? Math.min(els.length - 1, idx + 1) : Math.max(0, idx - 1);
+    if (targetIdx === idx) return;
+    const [el] = els.splice(idx, 1);
+    els.splice(targetIdx, 0, el);
+    setUiTick((t) => t + 1);
+    scheduleRender({ static: true, active: true });
+    scheduleSave();
+  }, [scheduleRender, scheduleSave]);
 
   const exportPng = useCallback(() => {
     const elements = elementsRef.current;
@@ -1797,12 +2230,114 @@ export default function App() {
     scheduleRender({ active: true });
   }, [syncHistoryFlags, scheduleSave, scheduleRender]);
 
+  const commitRemoteDrag = useCallback((strokeId?: string) => {
+    const rDrag = remoteDragRef.current;
+    if (!rDrag) return;
+    if (strokeId && rDrag.strokeId !== strokeId) return;
+    remoteDragRef.current = null;
+    alignmentGuidesRef.current = [];
+    sizeBadgeRef.current = null;
+    snapPreviewRef.current = null;
+
+    const patches: ElementPatch[] = [];
+    if (rDrag.kind === 'endpoint') {
+      const after = elementsRef.current.find((el) => el.id === rDrag.elementId);
+      if (after && after !== rDrag.origConn) {
+        patches.push({ before: rDrag.origConn, after });
+      }
+    } else {
+      for (const [id, before] of rDrag.snapshots.entries()) {
+        const after = elementsRef.current.find((el) => el.id === id);
+        if (after && after !== before) {
+          patches.push({ before, after });
+        }
+      }
+    }
+    if (patches.length > 0) {
+      historyRef.current.push({ type: 'patch', patches });
+      syncHistoryFlags();
+      scheduleSave();
+    }
+    scheduleRender({ static: true, active: true });
+  }, [syncHistoryFlags, scheduleSave, scheduleRender]);
+
+  const revertRemoteDrag = useCallback((strokeId?: string) => {
+    const rDrag = remoteDragRef.current;
+    if (!rDrag) return;
+    if (strokeId && rDrag.strokeId !== strokeId) return;
+    remoteDragRef.current = null;
+    alignmentGuidesRef.current = [];
+    sizeBadgeRef.current = null;
+    snapPreviewRef.current = null;
+
+    if (rDrag.kind === 'endpoint') {
+      const idx = elementsRef.current.findIndex((el) => el.id === rDrag.elementId);
+      if (idx !== -1) elementsRef.current[idx] = rDrag.origConn;
+    } else {
+      for (const [id, before] of rDrag.snapshots.entries()) {
+        const idx = elementsRef.current.findIndex((el) => el.id === id);
+        if (idx !== -1) elementsRef.current[idx] = before;
+      }
+    }
+    scheduleRender({ static: true, active: true });
+  }, [scheduleRender]);
+
+  const updateHoverTarget = useCallback((wp: Point2D, hitRadiusScreenPx: number): boolean => {
+    const cam = cameraRef.current;
+    const byId = buildElementMap();
+    let nextHandle: ResizeHandle | 'rotate' | 'start' | 'end' | null = null;
+    let nextElId: string | null = null;
+    let nextCursor: string | null = null;
+
+    if (toolRef.current === 'select' || altHeldRef.current) {
+      const sel = selectedIdRef.current ? byId.get(selectedIdRef.current) : undefined;
+      if (sel && isShapeElement(sel)) {
+        const h = hitShapeHandle(sel, wp, cam.zoom, hitRadiusScreenPx);
+        if (h) {
+          nextHandle = h;
+          nextCursor = cursorForHandle(h, sel.rotation ?? 0);
+        }
+      } else if (sel && isConnectorElement(sel)) {
+        const { start, end } = resolveConnectorEndpoints(sel, byId);
+        const endHitR = hitRadiusScreenPx / Math.max(0.1, cam.zoom);
+        if (Math.hypot(wp.x - start.x, wp.y - start.y) <= endHitR) {
+          nextHandle = 'start';
+          nextCursor = 'grab';
+        } else if (Math.hypot(wp.x - end.x, wp.y - end.y) <= endHitR) {
+          nextHandle = 'end';
+          nextCursor = 'grab';
+        }
+      }
+
+      if (!nextHandle && toolRef.current === 'select') {
+        const hitR = 8 / Math.max(0.1, cam.zoom);
+        for (let i = elementsRef.current.length - 1; i >= 0; i--) {
+          if (hitTestElement(elementsRef.current[i], wp, hitR, byId)) {
+            nextElId = elementsRef.current[i].id;
+            nextCursor = 'move';
+            break;
+          }
+        }
+      }
+    }
+
+    const changed =
+      hoveredHandleRef.current !== nextHandle ||
+      hoveredElIdRef.current !== nextElId;
+    hoveredHandleRef.current = nextHandle;
+    hoveredElIdRef.current = nextElId;
+    if (!phoneConnectedRef.current) {
+      setHoverCursor(nextCursor);
+    }
+    return changed;
+  }, [buildElementMap]);
+
   const enterMoveMode = useCallback(() => {
     if (modHeldRef.current) return;
     modHeldRef.current = true;
     setModHeld(true);
     cancelRemoteDrawStrokes(true);
-    sendToMobile('desktop.cursor', { mode: 'move' });
+    sendToMobile('desktop.cursor', { mode: 'move', action: 'move' });
     scheduleRender({ active: true });
   }, [cancelRemoteDrawStrokes, sendToMobile, scheduleRender]);
 
@@ -1814,9 +2349,39 @@ export default function App() {
     remoteSmoothNormRef.current.clear();
     remoteLastRawPointRef.current.clear();
     remoteStartRawPointRef.current.clear();
-    sendToMobile('desktop.cursor', { mode: 'draw' });
+    sendToMobile(
+      'desktop.cursor',
+      altHeldRef.current ? { mode: 'move', action: 'drag' } : { mode: 'draw' },
+    );
     scheduleRender({ active: true });
   }, [sendToMobile, scheduleRender]);
+
+  const enterAltMode = useCallback(() => {
+    if (altHeldRef.current) return;
+    altHeldRef.current = true;
+    setAltHeld(true);
+    cancelRemoteDrawStrokes(true);
+    sendToMobile('desktop.cursor', { mode: 'move', action: 'drag' });
+    scheduleRender({ active: true });
+  }, [cancelRemoteDrawStrokes, sendToMobile, scheduleRender]);
+
+  const exitAltMode = useCallback(() => {
+    if (!altHeldRef.current && !remoteDragRef.current) return;
+    altHeldRef.current = false;
+    setAltHeld(false);
+    const activeDrag = remoteDragRef.current;
+    if (activeDrag) {
+      const dragStrokeId = activeDrag.strokeId;
+      commitRemoteDrag(dragStrokeId);
+      remotePrevNormRef.current.delete(dragStrokeId);
+      remoteMoveMetaRef.current.delete(dragStrokeId);
+    }
+    sendToMobile(
+      'desktop.cursor',
+      modHeldRef.current ? { mode: 'move', action: 'move' } : { mode: 'draw' },
+    );
+    scheduleRender({ active: true });
+  }, [commitRemoteDrag, sendToMobile, scheduleRender]);
 
   // Prevent browser page zoom (trackpad pinch) & horizontal back-swipe navigation on /draw
   useEffect(() => {
@@ -1882,6 +2447,11 @@ export default function App() {
         redo();
         return;
       }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd' && selectedIdRef.current) {
+        e.preventDefault();
+        duplicateSelected();
+        return;
+      }
       if ((e.key === 'Delete' || e.key === 'Backspace') && selectedIdRef.current) {
         e.preventDefault();
         deleteSelected();
@@ -1896,12 +2466,34 @@ export default function App() {
           return;
         }
       }
+      if (selectedIdRef.current && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (e.key === ']') {
+          e.preventDefault();
+          reorderSelected('forward');
+          return;
+        }
+        if (e.key === '[') {
+          e.preventDefault();
+          reorderSelected('backward');
+          return;
+        }
+        const step = e.shiftKey ? 16 : 4;
+        if (e.key === 'ArrowLeft')  { e.preventDefault(); nudgeSelected(-step, 0); return; }
+        if (e.key === 'ArrowRight') { e.preventDefault(); nudgeSelected(step, 0); return; }
+        if (e.key === 'ArrowUp')    { e.preventDefault(); nudgeSelected(0, -step); return; }
+        if (e.key === 'ArrowDown')  { e.preventDefault(); nudgeSelected(0, step); return; }
+      }
       if (e.key === 'Shift') {
         shiftHeldRef.current = true;
+        if (activeLocalDraftRef.current || activeRemoteDraftRef.current.size > 0 || selectDragRef.current || remoteDragRef.current) {
+          scheduleRender({ active: true });
+        }
       }
-      if (e.key === 'Alt') {
+      if (e.key === 'Alt' || e.key === 'AltGraph') {
         e.preventDefault();
-        altHeldRef.current = true;
+        enterAltMode();
+      } else if (altHeldRef.current && !e.altKey) {
+        exitAltMode();
       }
       if ((e.key === 'Control' || e.key === 'Meta') && !modHeldRef.current) {
         enterMoveMode();
@@ -1921,17 +2513,28 @@ export default function App() {
           r: 'rect',
           o: 'ellipse',
           d: 'diamond',
+          t: 'triangle',
           l: 'line',
           a: 'arrow',
         };
         if (toolMap[k]) {
           setTool(toolMap[k]);
+          setShowShapesMenu(false);
           if (toolMap[k] !== 'select') selectElement(null);
         }
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.key === 'Shift') shiftHeldRef.current = false;
+      if (e.key === 'Shift') {
+        shiftHeldRef.current = false;
+        if (activeLocalDraftRef.current || activeRemoteDraftRef.current.size > 0 || selectDragRef.current || remoteDragRef.current) {
+          scheduleRender({ active: true });
+        }
+      }
+      if (e.key === 'Alt' || e.key === 'AltGraph') {
+        e.preventDefault();
+        exitAltMode();
+      }
       if (e.key === 'Control' || e.key === 'Meta') exitMoveMode();
       if (e.code === 'Space') {
         spaceHeldRef.current = false;
@@ -1940,20 +2543,31 @@ export default function App() {
     };
     const onBlur = () => {
       shiftHeldRef.current = false;
+      exitAltMode();
       exitMoveMode();
       spaceHeldRef.current = false;
       setSpaceHeld(false);
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        onBlur();
+      }
     };
 
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup',   onKeyUp);
     window.addEventListener('blur',    onBlur);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup',   onKeyUp);
       window.removeEventListener('blur',    onBlur);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [undo, redo, deleteSelected, selectElement, enterMoveMode, exitMoveMode]);
+  }, [
+    undo, redo, deleteSelected, duplicateSelected, reorderSelected, nudgeSelected,
+    selectElement, enterMoveMode, exitMoveMode, enterAltMode, exitAltMode, scheduleRender,
+  ]);
 
   // ── Sync tool/color to phone ──────────────────────────────────────────────
   useEffect(() => {
@@ -1995,6 +2609,7 @@ export default function App() {
         color: draft.color,
         strokeWidth: draft.strokeWidth,
         strokeStyle: draft.strokeStyle,
+        ...(draft.shape === 'rect' ? { cornerRadius: draft.cornerRadius ?? cornerRadiusRef.current } : {}),
         fill: draft.fill,
         bounds: computeShapeBounds(r),
         createdAt: Date.now(),
@@ -2061,12 +2676,16 @@ export default function App() {
         if (msg.payload.role === 'mobile') {
           phoneConnectedRef.current = false;
           setPhoneConnected(false);
+          if (remoteDragRef.current) commitRemoteDrag();
+          remoteMoveMetaRef.current.clear();
           activeRemoteRef.current.clear();
           activeRemoteDraftRef.current.clear();
           remotePrevNormRef.current.clear();
           remoteSmoothNormRef.current.clear();
           remoteLastRawPointRef.current.clear();
           remoteStartRawPointRef.current.clear();
+          alignmentGuidesRef.current = [];
+          sizeBadgeRef.current = null;
           snapPreviewRef.current = null;
           scheduleRender({ active: true });
         }
@@ -2089,25 +2708,86 @@ export default function App() {
             maxDistSq: 0,
             startedAt: Date.now(),
           });
-          if (altHeldRef.current && selectedIdRef.current) {
-            const sel = elementsRef.current.find((el) => el.id === selectedIdRef.current);
-            if (sel) {
-              const snaps = new Map<string, BoardElement>([[sel.id, sel]]);
-              if (isShapeElement(sel)) {
-                for (const el of elementsRef.current) {
-                  if (isConnectorElement(el) && (el.startBinding?.elementId === sel.id || el.endBinding?.elementId === sel.id)) {
-                    snaps.set(el.id, el);
-                  }
-                }
+
+          // Pure Ctrl/Cmd Move mode always slides cursor without dragging/resizing
+          if (!modHeldRef.current && selectedIdRef.current) {
+            const cam = cameraRef.current;
+            const byId = buildElementMap();
+            const sel = byId.get(selectedIdRef.current);
+            const curWp = cursorTargetWorldRef.current;
+
+            if (sel && isShapeElement(sel)) {
+              const hitHandle = hitShapeHandle(sel, curWp, cam.zoom, 18);
+              if (hitHandle === 'rotate') {
+                const center = getShapeCenter(sel);
+                remoteDragRef.current = {
+                  kind: 'rotate',
+                  strokeId,
+                  elementId: sel.id,
+                  origShape: sel,
+                  snapshots: collectElementSnapshots(elementsRef.current, sel),
+                  origRotation: sel.rotation ?? 0,
+                  startAngle: Math.atan2(curWp.y - center.y, curWp.x - center.x),
+                };
+                sendToMobile('desktop.cursor', { mode: 'move', action: 'resize' });
+                break;
               }
+              if (hitHandle) {
+                remoteDragRef.current = {
+                  kind: 'resize',
+                  strokeId,
+                  elementId: sel.id,
+                  handle: hitHandle,
+                  origShape: sel,
+                  snapshots: collectElementSnapshots(elementsRef.current, sel),
+                  dx: 0,
+                  dy: 0,
+                };
+                sendToMobile('desktop.cursor', { mode: 'move', action: 'resize' });
+                break;
+              }
+            }
+
+            if (sel && isConnectorElement(sel)) {
+              const { start, end } = resolveConnectorEndpoints(sel, byId);
+              const endHitR = 18 / Math.max(0.1, cam.zoom);
+              if (Math.hypot(curWp.x - start.x, curWp.y - start.y) <= endHitR) {
+                remoteDragRef.current = {
+                  kind: 'endpoint',
+                  strokeId,
+                  elementId: sel.id,
+                  which: 'start',
+                  origConn: sel,
+                  curPt: { ...start },
+                };
+                sendToMobile('desktop.cursor', { mode: 'move', action: 'resize' });
+                break;
+              }
+              if (Math.hypot(curWp.x - end.x, curWp.y - end.y) <= endHitR) {
+                remoteDragRef.current = {
+                  kind: 'endpoint',
+                  strokeId,
+                  elementId: sel.id,
+                  which: 'end',
+                  origConn: sel,
+                  curPt: { ...end },
+                };
+                sendToMobile('desktop.cursor', { mode: 'move', action: 'resize' });
+                break;
+              }
+            }
+
+            if (altHeldRef.current && sel) {
               remoteDragRef.current = {
+                kind: 'move',
                 strokeId,
                 elementId: sel.id,
                 orig: sel,
-                snapshots: snaps,
+                snapshots: collectElementSnapshots(elementsRef.current, sel),
                 dx: 0,
                 dy: 0,
               };
+              sendToMobile('desktop.cursor', { mode: 'move', action: 'drag' });
             }
           }
           break;
@@ -2154,6 +2834,7 @@ export default function App() {
             color: c,
             strokeWidth: Math.max(2, bw * 0.6),
             strokeStyle: strokeStyleRef.current,
+            cornerRadius: activeTool === 'rect' ? cornerRadiusRef.current : undefined,
             fill: shapeFillRef.current,
           });
           scheduleRender({ active: true });
@@ -2219,20 +2900,117 @@ export default function App() {
           );
           const rDrag = remoteDragRef.current;
           if (rDrag && rDrag.strokeId === strokeId) {
-            rDrag.dx += dx;
-            rDrag.dy += dy;
-            const idx = elementsRef.current.findIndex((el) => el.id === rDrag.elementId);
-            if (idx !== -1) {
-              let moved = translateElement(rDrag.orig, rDrag.dx, rDrag.dy);
-              if (isConnectorElement(moved)) {
-                moved = { ...moved, startBinding: null, endBinding: null };
+            if (rDrag.kind === 'move') {
+              rDrag.dx += dx;
+              rDrag.dy += dy;
+              const idx = elementsRef.current.findIndex((el) => el.id === rDrag.elementId);
+              if (idx !== -1) {
+                let moved = translateElement(rDrag.orig, rDrag.dx, rDrag.dy);
+                if (isShapeElement(moved) && !modHeldRef.current) {
+                  const snap = computeSnapGuides(
+                    moved.bounds,
+                    elementsRef.current,
+                    moved.id,
+                    6 / Math.max(0.1, cameraRef.current.zoom),
+                  );
+                  if (snap.dx !== 0 || snap.dy !== 0) {
+                    moved = translateElement(moved, snap.dx, snap.dy);
+                  }
+                  alignmentGuidesRef.current = snap.guides;
+                } else {
+                  alignmentGuidesRef.current = [];
+                }
+                if (isConnectorElement(moved)) {
+                  moved = { ...moved, startBinding: null, endBinding: null };
+                }
+                elementsRef.current[idx] = moved;
+                syncBoundConnectors(elementsRef.current);
+                scheduleRender({ static: true, active: true });
               }
-              elementsRef.current[idx] = moved;
-              syncBoundConnectors(elementsRef.current);
-              scheduleRender({ static: true, active: true });
+            } else if (rDrag.kind === 'resize') {
+              rDrag.dx += dx;
+              rDrag.dy += dy;
+              const idx = elementsRef.current.findIndex((el) => el.id === rDrag.elementId);
+              if (idx !== -1) {
+                const nextShape = resizeShapeByDelta(
+                  rDrag.origShape,
+                  rDrag.handle,
+                  rDrag.dx,
+                  rDrag.dy,
+                  { keepAspect: shiftHeldRef.current },
+                );
+                elementsRef.current[idx] = nextShape;
+                syncBoundConnectors(elementsRef.current);
+                const handlePt = getShapeHandles(nextShape, cameraRef.current.zoom)
+                  .find((h) => h.handle === rDrag.handle)?.pt;
+                if (handlePt) {
+                  cursorTargetWorldRef.current = { ...handlePt };
+                  cursorDisplayWorldRef.current = { ...handlePt };
+                }
+                sizeBadgeRef.current = {
+                  x: nextShape.x + nextShape.w / 2,
+                  y: nextShape.bounds.maxY,
+                  text: `${Math.round(nextShape.w)} × ${Math.round(nextShape.h)}`,
+                };
+                scheduleRender({ static: true, active: true });
+              }
+            } else if (rDrag.kind === 'rotate') {
+              moveCursorBy(dx, dy);
+              const idx = elementsRef.current.findIndex((el) => el.id === rDrag.elementId);
+              if (idx !== -1) {
+                const center = getShapeCenter(rDrag.origShape);
+                const curWp = cursorTargetWorldRef.current;
+                let rot = rDrag.origRotation + (Math.atan2(curWp.y - center.y, curWp.x - center.x) - rDrag.startAngle);
+                if (shiftHeldRef.current) {
+                  const step = Math.PI / 12;
+                  rot = Math.round(rot / step) * step;
+                }
+                const nextShape: ShapeElement = {
+                  ...rDrag.origShape,
+                  rotation: rot,
+                  bounds: computeShapeBounds({ ...rDrag.origShape, rotation: rot }),
+                };
+                elementsRef.current[idx] = nextShape;
+                syncBoundConnectors(elementsRef.current);
+                const deg = Math.round(((rot * 180) / Math.PI) % 360);
+                sizeBadgeRef.current = {
+                  x: center.x,
+                  y: nextShape.bounds.maxY,
+                  text: `${deg}°`,
+                };
+                scheduleRender({ static: true, active: true });
+              }
+            } else if (rDrag.kind === 'endpoint') {
+              rDrag.curPt = { x: rDrag.curPt.x + dx, y: rDrag.curPt.y + dy };
+              cursorTargetWorldRef.current = { ...rDrag.curPt };
+              const idx = elementsRef.current.findIndex((el) => el.id === rDrag.elementId);
+              if (idx !== -1) {
+                const snap = findSnapAnchor(rDrag.curPt, elementsRef.current, 18 / Math.max(0.1, cameraRef.current.zoom));
+                snapPreviewRef.current = snap ? { shape: snap.shape, activeAnchor: snap.binding } : null;
+                const cur = elementsRef.current[idx];
+                if (isConnectorElement(cur)) {
+                  const nextConn: ConnectorElement = rDrag.which === 'start'
+                    ? {
+                        ...cur,
+                        start: snap ? snap.pt : rDrag.curPt,
+                        startBinding: snap ? snap.binding : null,
+                      }
+                    : {
+                        ...cur,
+                        end: snap ? snap.pt : snapLineEnd(cur.start, rDrag.curPt, shiftHeldRef.current),
+                        endBinding: snap ? snap.binding : null,
+                      };
+                  nextConn.bounds = computeConnectorBounds(nextConn);
+                  elementsRef.current[idx] = nextConn;
+                  syncBoundConnectors(elementsRef.current);
+                  scheduleRender({ static: true, active: true });
+                }
+              }
             }
           } else {
             moveCursorBy(dx, dy);
+            const changed = updateHoverTarget(cursorTargetWorldRef.current, 18);
+            if (changed) scheduleRender({ active: true });
           }
           remotePrevNormRef.current.set(strokeId, { x: newest.x, y: newest.y });
           break;
@@ -2294,11 +3072,24 @@ export default function App() {
           cursorTargetWorldRef.current = wp;
           if (draft.kind === 'shape') {
             draft.current = wp;
+            const r = normalizeRect(draft.start, wp, shiftHeldRef.current);
+            sizeBadgeRef.current = {
+              x: r.x + r.w / 2,
+              y: r.y + r.h,
+              text: `${Math.round(r.w)} × ${Math.round(r.h)}`,
+            };
           } else {
             const snap = findSnapAnchor(wp, elementsRef.current, 18 / cameraRef.current.zoom);
             snapPreviewRef.current = snap ? { shape: snap.shape, activeAnchor: snap.binding } : null;
             draft.end = snap ? snap.pt : snapLineEnd(draft.start, wp, shiftHeldRef.current);
             draft.endBinding = snap ? snap.binding : null;
+            sizeBadgeRef.current = shiftHeldRef.current && !snap
+              ? {
+                  x: (draft.start.x + draft.end.x) / 2,
+                  y: Math.max(draft.start.y, draft.end.y),
+                  text: `${Math.round((Math.atan2(draft.end.y - draft.start.y, draft.end.x - draft.start.x) * 180) / Math.PI)}°`,
+                }
+              : null;
           }
           scheduleRender({ active: true });
           break;
@@ -2356,20 +3147,15 @@ export default function App() {
         if (wasMoveGesture) {
           const rDrag = remoteDragRef.current;
           if (rDrag && rDrag.strokeId === strokeId) {
-            remoteDragRef.current = null;
-            const patches: ElementPatch[] = [];
-            for (const [id, before] of rDrag.snapshots.entries()) {
-              const after = elementsRef.current.find((el) => el.id === id);
-              if (after && after !== before) {
-                patches.push({ before, after });
-              }
-            }
-            if (patches.length > 0) {
-              historyRef.current.push({ type: 'patch', patches });
-              syncHistoryFlags();
-              scheduleSave();
-            }
-            scheduleRender({ static: true, active: true });
+            commitRemoteDrag(strokeId);
+            sendToMobile(
+              'desktop.cursor',
+              modHeldRef.current
+                ? { mode: 'move', action: 'move' }
+                : altHeldRef.current
+                  ? { mode: 'move', action: 'drag' }
+                  : { mode: 'draw' },
+            );
             break;
           }
           if (moveMeta && moveMeta.maxDistSq < 0.0004 && Date.now() - moveMeta.startedAt < 320) {
@@ -2428,9 +3214,19 @@ export default function App() {
         if (draft) {
           activeRemoteDraftRef.current.delete(strokeId);
           snapPreviewRef.current = null;
+          sizeBadgeRef.current = null;
           if (lastRaw) {
             const win = getWritingWindow();
-            const wp = windowNormToWorld(lastRaw.x, lastRaw.y, win);
+            const endNorm = filterState
+              ? filterOneEuroPoint(
+                  filterState,
+                  { x: lastRaw.x, y: lastRaw.y },
+                  lastRaw.dt,
+                  settingsRef.current.phoneSmoothness,
+                  1,
+                )
+              : { x: lastRaw.x, y: lastRaw.y };
+            const wp = windowNormToWorld(endNorm.x, endNorm.y, win);
             if (draft.kind === 'shape') {
               draft.current = wp;
             } else {
@@ -2494,6 +3290,17 @@ export default function App() {
         remoteSmoothNormRef.current.delete(strokeId);
         remoteLastRawPointRef.current.delete(strokeId);
         remoteStartRawPointRef.current.delete(strokeId);
+        if (remoteDragRef.current?.strokeId === strokeId) {
+          revertRemoteDrag(strokeId);
+          sendToMobile(
+            'desktop.cursor',
+            modHeldRef.current
+              ? { mode: 'move', action: 'move' }
+              : altHeldRef.current
+                ? { mode: 'move', action: 'drag' }
+                : { mode: 'draw' },
+          );
+        }
         const erased = erasingRemoteRef.current.get(strokeId);
         if (erased && erased.length > 0) {
           for (let i = erased.length - 1; i >= 0; i--) {
@@ -2505,6 +3312,8 @@ export default function App() {
         erasingRemoteRef.current.delete(strokeId);
         activeRemoteDraftRef.current.delete(strokeId);
         activeRemoteRef.current.delete(strokeId);
+        sizeBadgeRef.current = null;
+        alignmentGuidesRef.current = [];
         snapPreviewRef.current = null;
         scheduleRender({ active: true });
         break;
@@ -2541,7 +3350,8 @@ export default function App() {
     }
   }, [
     undo, clearBoard, moveCursorBy, cancelRemoteDrawStrokes,
-    enterMoveMode, exitMoveMode, getWritingWindow, getCachedStrokePath,
+    enterMoveMode, exitMoveMode, commitRemoteDrag, revertRemoteDrag, updateHoverTarget,
+    getWritingWindow, getCachedStrokePath,
     autoPanToWorldPoint, eraseAtPoint, commitDraftElement, syncHistoryFlags,
     scheduleSave, sendToMobile, scheduleRender, buildElementMap, selectElement, pushToast,
   ]);
@@ -2746,23 +3556,7 @@ export default function App() {
     scheduleSave('meta');
   };
 
-  // ── Selection handle hit-testing ─────────────────────────────────────────
-  const hitResizeCorner = (shape: ShapeElement, wp: Point2D, camZoom: number): ResizeCorner | null => {
-    const pad = 6 / camZoom;
-    const hitR = 10 / camZoom;
-    const b = shape.bounds;
-    const corners: { corner: ResizeCorner; x: number; y: number }[] = [
-      { corner: 'nw', x: b.minX - pad, y: b.minY - pad },
-      { corner: 'ne', x: b.maxX + pad, y: b.minY - pad },
-      { corner: 'sw', x: b.minX - pad, y: b.maxY + pad },
-      { corner: 'se', x: b.maxX + pad, y: b.maxY + pad },
-    ];
-    for (const c of corners) {
-      if (Math.hypot(wp.x - c.x, wp.y - c.y) <= hitR) return c.corner;
-    }
-    return null;
-  };
-
+  // ── Selection handle hit-testing (legacy wrapper kept clean) ────────────
   const onDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const wp = screenToWorld(e.clientX, e.clientY, cameraRef.current);
     const byId = buildElementMap();
@@ -2780,6 +3574,10 @@ export default function App() {
 
   // ── Local pointer (mouse / trackpad / local stylus) ──────────────────────
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (altHeldRef.current && !e.altKey) {
+      exitAltMode();
+    }
+    if (showShapesMenu) setShowShapesMenu(false);
     if (editingElIdRef.current) {
       commitElementLabel(editingElIdRef.current, labelInput);
     }
@@ -2813,22 +3611,29 @@ export default function App() {
       const byId = buildElementMap();
       const sel = selectedIdRef.current ? byId.get(selectedIdRef.current) : undefined;
 
-      // 1. Check resize/endpoint handles on currently selected element
+      // 1. Check 8 resize handles, rotation knob, and endpoint handles on currently selected element
       if (sel && isShapeElement(sel)) {
-        const corner = hitResizeCorner(sel, wp, cam.zoom);
-        if (corner) {
-          const snaps = new Map<string, BoardElement>([[sel.id, sel]]);
-          for (const el of elementsRef.current) {
-            if (isConnectorElement(el) && (el.startBinding?.elementId === sel.id || el.endBinding?.elementId === sel.id)) {
-              snaps.set(el.id, el);
-            }
-          }
+        const hitHandle = hitShapeHandle(sel, wp, cam.zoom, 12);
+        if (hitHandle === 'rotate') {
+          const center = getShapeCenter(sel);
+          selectDragRef.current = {
+            mode: 'rotate',
+            elementId: sel.id,
+            origShape: sel,
+            startAngle: Math.atan2(wp.y - center.y, wp.x - center.x),
+            origRotation: sel.rotation ?? 0,
+            snapshots: collectElementSnapshots(elementsRef.current, sel),
+          };
+          return;
+        }
+        if (hitHandle) {
           selectDragRef.current = {
             mode: 'resize',
             elementId: sel.id,
-            corner,
+            handle: hitHandle,
             origShape: sel,
-            snapshots: snaps,
+            startWorld: wp,
+            snapshots: collectElementSnapshots(elementsRef.current, sel),
           };
           return;
         }
@@ -2870,21 +3675,14 @@ export default function App() {
       if (isShapeElement(hitEl)) {
         setShapeFill(hitEl.fill);
         setStrokeStyle(hitEl.strokeStyle ?? 'solid');
+        if (hitEl.shape === 'rect') setCornerRadius(hitEl.cornerRadius ?? 10);
       }
 
-      const snaps = new Map<string, BoardElement>([[hitEl.id, hitEl]]);
-      if (isShapeElement(hitEl)) {
-        for (const el of elementsRef.current) {
-          if (isConnectorElement(el) && (el.startBinding?.elementId === hitEl.id || el.endBinding?.elementId === hitEl.id)) {
-            snaps.set(el.id, el);
-          }
-        }
-      }
       selectDragRef.current = {
         mode: 'move',
         elementId: hitEl.id,
         startWorld: wp,
-        snapshots: snaps,
+        snapshots: collectElementSnapshots(elementsRef.current, hitEl),
       };
       return;
     }
@@ -2911,6 +3709,7 @@ export default function App() {
         color: colorRef.current,
         strokeWidth: Math.max(2, widthRef.current * 0.6),
         strokeStyle: strokeStyleRef.current,
+        cornerRadius: t === 'rect' ? cornerRadiusRef.current : undefined,
         fill: shapeFillRef.current,
       };
       scheduleRender({ active: true });
@@ -2993,13 +3792,16 @@ export default function App() {
         return;
       }
 
-      if (phoneConnectedRef.current) scheduleRender({ active: true });
+      const hoverChanged = updateHoverTarget(wp, phoneConnectedRef.current ? 18 : 12);
+      if (hoverChanged || phoneConnectedRef.current) {
+        scheduleRender({ active: true });
+      }
       return;
     }
 
     if (e.pointerId !== localPointerIdRef.current) return;
 
-    // ── Active Select drag (move / resize / endpoint rebind) ──────────────
+    // ── Active Select drag (move / resize / rotate / endpoint rebind) ─────
     const drag = selectDragRef.current;
     if (drag) {
       if (drag.mode === 'move') {
@@ -3010,6 +3812,20 @@ export default function App() {
           const idx = elementsRef.current.findIndex((el) => el.id === drag.elementId);
           if (idx !== -1) {
             let moved = translateElement(orig, dx, dy);
+            if (isShapeElement(moved) && !modHeldRef.current) {
+              const snap = computeSnapGuides(
+                moved.bounds,
+                elementsRef.current,
+                moved.id,
+                6 / Math.max(0.1, cam.zoom),
+              );
+              if (snap.dx !== 0 || snap.dy !== 0) {
+                moved = translateElement(moved, snap.dx, snap.dy);
+              }
+              alignmentGuidesRef.current = snap.guides;
+            } else {
+              alignmentGuidesRef.current = [];
+            }
             if (isConnectorElement(moved)) {
               moved = { ...moved, startBinding: null, endBinding: null };
             }
@@ -3019,38 +3835,48 @@ export default function App() {
           }
         }
       } else if (drag.mode === 'resize') {
-        const o = drag.origShape;
-        const right = o.x + o.w;
-        const bottom = o.y + o.h;
-        let nx = o.x;
-        let ny = o.y;
-        let nw = o.w;
-        let nh = o.h;
-        const minSize = 18;
-        if (drag.corner === 'nw' || drag.corner === 'sw') {
-          nx = Math.min(wp.x, right - minSize);
-          nw = right - nx;
-        } else {
-          nw = Math.max(minSize, wp.x - o.x);
-        }
-        if (drag.corner === 'nw' || drag.corner === 'ne') {
-          ny = Math.min(wp.y, bottom - minSize);
-          nh = bottom - ny;
-        } else {
-          nh = Math.max(minSize, wp.y - o.y);
-        }
+        const dx = wp.x - drag.startWorld.x;
+        const dy = wp.y - drag.startWorld.y;
         const idx = elementsRef.current.findIndex((el) => el.id === drag.elementId);
         if (idx !== -1) {
+          const nextShape = resizeShapeByDelta(
+            drag.origShape,
+            drag.handle,
+            dx,
+            dy,
+            { keepAspect: e.shiftKey, fromCenter: e.altKey },
+          );
+          elementsRef.current[idx] = nextShape;
+          syncBoundConnectors(elementsRef.current);
+          sizeBadgeRef.current = {
+            x: nextShape.x + nextShape.w / 2,
+            y: nextShape.bounds.maxY,
+            text: `${Math.round(nextShape.w)} × ${Math.round(nextShape.h)}`,
+          };
+          scheduleRender({ static: true, active: true });
+        }
+      } else if (drag.mode === 'rotate') {
+        const idx = elementsRef.current.findIndex((el) => el.id === drag.elementId);
+        if (idx !== -1) {
+          const center = getShapeCenter(drag.origShape);
+          let rot = drag.origRotation + (Math.atan2(wp.y - center.y, wp.x - center.x) - drag.startAngle);
+          if (e.shiftKey) {
+            const step = Math.PI / 12;
+            rot = Math.round(rot / step) * step;
+          }
           const nextShape: ShapeElement = {
-            ...o,
-            x: nx,
-            y: ny,
-            w: nw,
-            h: nh,
-            bounds: computeShapeBounds({ x: nx, y: ny, w: nw, h: nh }),
+            ...drag.origShape,
+            rotation: rot,
+            bounds: computeShapeBounds({ ...drag.origShape, rotation: rot }),
           };
           elementsRef.current[idx] = nextShape;
           syncBoundConnectors(elementsRef.current);
+          const deg = Math.round(((rot * 180) / Math.PI) % 360);
+          sizeBadgeRef.current = {
+            x: center.x,
+            y: nextShape.bounds.maxY,
+            text: `${deg}°`,
+          };
           scheduleRender({ static: true, active: true });
         }
       } else if (drag.mode === 'endpoint') {
@@ -3095,11 +3921,24 @@ export default function App() {
       const d = activeLocalDraftRef.current;
       if (d.kind === 'shape') {
         d.current = wp;
+        const r = normalizeRect(d.start, wp, e.shiftKey);
+        sizeBadgeRef.current = {
+          x: r.x + r.w / 2,
+          y: r.y + r.h,
+          text: `${Math.round(r.w)} × ${Math.round(r.h)}`,
+        };
       } else {
         const snap = findSnapAnchor(wp, elementsRef.current, 18 / cam.zoom);
         snapPreviewRef.current = snap ? { shape: snap.shape, activeAnchor: snap.binding } : null;
-        d.end = snap ? snap.pt : snapLineEnd(d.start, wp, shiftHeldRef.current);
+        d.end = snap ? snap.pt : snapLineEnd(d.start, wp, e.shiftKey);
         d.endBinding = snap ? snap.binding : null;
+        sizeBadgeRef.current = e.shiftKey && !snap
+          ? {
+              x: (d.start.x + d.end.x) / 2,
+              y: Math.max(d.start.y, d.end.y),
+              text: `${Math.round((Math.atan2(d.end.y - d.start.y, d.end.x - d.start.x) * 180) / Math.PI)}°`,
+            }
+          : null;
       }
       scheduleRender({ active: true });
       return;
@@ -3139,6 +3978,8 @@ export default function App() {
     if (drag) {
       selectDragRef.current = null;
       snapPreviewRef.current = null;
+      alignmentGuidesRef.current = [];
+      sizeBadgeRef.current = null;
       const patches: ElementPatch[] = [];
       if (drag.mode === 'endpoint') {
         const after = elementsRef.current.find((el) => el.id === drag.elementId);
@@ -3177,6 +4018,7 @@ export default function App() {
       const draft = activeLocalDraftRef.current;
       activeLocalDraftRef.current = null;
       snapPreviewRef.current = null;
+      sizeBadgeRef.current = null;
       commitDraftElement(draft);
       scheduleRender({ active: true });
       return;
@@ -3201,11 +4043,15 @@ export default function App() {
   };
 
   // Compute contextual toolbar visibility & inline label overlay position
+  void uiTick;
   const selectedEl = selectedId
     ? elementsRef.current.find((e) => e.id === selectedId) ?? null
     : null;
   const showConnectorOptions = isConnectorTool(tool) || (selectedEl !== null && isConnectorElement(selectedEl));
   const showShapeOptions = isShapeTool(tool) || (selectedEl !== null && isShapeElement(selectedEl));
+  const activeShapeFills = settings.paperTheme === 'light' ? LIGHT_SHAPE_FILLS : SHAPE_FILLS;
+  const isExtraShapeActive =
+    tool === 'triangle' || tool === 'parallelogram' || tool === 'pill' || tool === 'hexagon' || tool === 'cylinder';
 
   const editingEl = editingElId
     ? elementsRef.current.find((e) => e.id === editingElId && (isShapeElement(e) || isConnectorElement(e))) ?? null
@@ -3233,7 +4079,7 @@ export default function App() {
             : phoneConnected
               ? 'none'
               : tool === 'select'
-                ? 'default'
+                ? (hoverCursor ?? 'default')
                 : 'crosshair',
         }}
       />
@@ -3242,7 +4088,7 @@ export default function App() {
         style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 55 }}
       />
 
-      {/* ── Inline Shape / Connector Label Editor ── */}
+      {/* ── Inline Shape / Connector Multi-line Label Editor ── */}
       {editingEl && (isShapeElement(editingEl) || isConnectorElement(editingEl)) && (() => {
         const cam = cameraRef.current;
         const worldPt = isShapeElement(editingEl)
@@ -3251,17 +4097,20 @@ export default function App() {
         const cx = (worldPt.x - cam.x) * cam.zoom;
         const cy = (worldPt.y - cam.y) * cam.zoom;
         const boxW = isShapeElement(editingEl)
-          ? Math.max(120, Math.min(260, editingEl.w * cam.zoom - 12))
-          : 150;
+          ? Math.max(140, Math.min(300, editingEl.w * cam.zoom - 12))
+          : 160;
+        const lineCount = Math.max(1, labelInput.split('\n').length);
+        const boxH = Math.min(140, Math.max(36, 20 + lineCount * 20));
         return (
-          <input
+          <textarea
             autoFocus
             value={labelInput}
-            placeholder="Label..."
+            placeholder="Label… (Shift+Enter newline)"
+            rows={lineCount}
             onChange={(e) => setLabelInput(e.target.value)}
             onBlur={() => commitElementLabel(editingEl.id, labelInput)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') {
+              if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
                 commitElementLabel(editingEl.id, labelInput);
               } else if (e.key === 'Escape') {
@@ -3272,15 +4121,18 @@ export default function App() {
             style={{
               position: 'fixed',
               left: cx - boxW / 2,
-              top: cy - 16,
+              top: cy - boxH / 2,
               width: boxW,
-              height: 32,
+              height: boxH,
+              padding: '6px 8px',
               textAlign: 'center',
+              resize: 'none',
               background: 'rgba(15, 23, 42, 0.96)',
               color: '#f8fafc',
               border: '1.5px solid #38bdf8',
               borderRadius: 8,
-              fontSize: 14,
+              fontSize: 13.5,
+              lineHeight: 1.35,
               outline: 'none',
               zIndex: 40,
             }}
@@ -3455,13 +4307,23 @@ export default function App() {
             <button onClick={() => { setTool('ellipse'); selectElement(null); }} title="Circle / Ellipse (O · Shift for circle)" aria-label="Ellipse" className="sc-tool-btn" data-active={tool === 'ellipse'}>
               <EllipseSvg />
             </button>
-            <button onClick={() => { setTool('diamond'); selectElement(null); }} title="Diamond / Decision (D)" aria-label="Diamond" className="sc-tool-btn" data-active={tool === 'diamond'}>
+            <button onClick={() => { setTool('diamond'); setShowShapesMenu(false); selectElement(null); }} title="Diamond / Decision (D)" aria-label="Diamond" className="sc-tool-btn" data-active={tool === 'diamond'}>
               <DiamondSvg />
             </button>
-            <button onClick={() => { setTool('line'); selectElement(null); }} title="Line (L · Shift snaps angle)" aria-label="Line" className="sc-tool-btn" data-active={tool === 'line'}>
+            <button
+              onClick={() => setShowShapesMenu((v) => !v)}
+              title="More shapes (Triangle, I/O, Pill, Hexagon, Database)"
+              aria-label="More shapes"
+              className="sc-tool-btn"
+              data-active={showShapesMenu || isExtraShapeActive}
+              style={{ width: 24 }}
+            >
+              <ShapesMoreSvg />
+            </button>
+            <button onClick={() => { setTool('line'); setShowShapesMenu(false); selectElement(null); }} title="Line (L · Shift snaps angle)" aria-label="Line" className="sc-tool-btn" data-active={tool === 'line'}>
               <LineSvg />
             </button>
-            <button onClick={() => { setTool('arrow'); selectElement(null); }} title="Arrow Connector (A · snaps to shape ports)" aria-label="Arrow" className="sc-tool-btn" data-active={tool === 'arrow'}>
+            <button onClick={() => { setTool('arrow'); setShowShapesMenu(false); selectElement(null); }} title="Arrow Connector (A · snaps to shape ports)" aria-label="Arrow" className="sc-tool-btn" data-active={tool === 'arrow'}>
               <ArrowSvg />
             </button>
 
@@ -3500,12 +4362,12 @@ export default function App() {
                 <path d="M12 18h.01" />
               </svg>
               <span className="sc-phone-label">
-                {phoneConnected ? (modHeld ? 'Moving' : 'Phone Live') : 'Connect Phone'}
+                {phoneConnected ? (altHeld ? 'Dragging' : modHeld ? 'Moving' : 'Phone Live') : 'Connect Phone'}
               </span>
               <span
                 className={`sc-live-dot ${phoneConnected ? 'sc-pulse' : ''}`}
                 style={{
-                  background: phoneConnected ? (modHeld ? '#38bdf8' : '#34d399') : '#bae6fd',
+                  background: phoneConnected ? (altHeld ? '#fbbf24' : modHeld ? '#38bdf8' : '#34d399') : '#bae6fd',
                 }}
               />
             </button>
@@ -3603,7 +4465,40 @@ export default function App() {
         </div>
       )}
 
-      {/* ── Floating Style Dock (Colors & Stroke Width) ── */}
+      {/* ── More Shapes Popover ── */}
+      {showShapesMenu && (
+        <div data-scripta-ui="true" className="sc-shapes-popover sc-pop-in">
+          {(
+            [
+              { kind: 'rect', icon: <RectSvg />, hint: 'R' },
+              { kind: 'ellipse', icon: <EllipseSvg />, hint: 'O' },
+              { kind: 'diamond', icon: <DiamondSvg />, hint: 'D' },
+              { kind: 'triangle', icon: <TriangleSvg />, hint: 'T' },
+              { kind: 'parallelogram', icon: <ParallelogramSvg />, hint: '' },
+              { kind: 'pill', icon: <PillSvg />, hint: '' },
+              { kind: 'hexagon', icon: <HexagonSvg />, hint: '' },
+              { kind: 'cylinder', icon: <CylinderSvg />, hint: '' },
+            ] as const
+          ).map((item) => (
+            <button
+              key={item.kind}
+              className="sc-shape-tile"
+              data-active={tool === item.kind}
+              onClick={() => {
+                setTool(item.kind);
+                setShowShapesMenu(false);
+                selectElement(null);
+              }}
+              title={item.hint ? `${SHAPE_LABELS[item.kind]} (${item.hint})` : SHAPE_LABELS[item.kind]}
+            >
+              {item.icon}
+              <span>{SHAPE_LABELS[item.kind]}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* ── Floating Style Dock (Colors & Stroke Width — edits selected element live!) ── */}
       <div data-scripta-ui="true" className="sc-style-dock">
         {(settings.paperTheme === 'light'
           ? ['#1e293b', '#0284c7', '#059669', '#d97706', '#e11d48']
@@ -3611,8 +4506,8 @@ export default function App() {
         ).map((c) => (
           <button
             key={c}
-            onClick={() => setColor(c)}
-            title={`Ink color ${c}`}
+            onClick={() => applyColor(c)}
+            title={`Color ${c}`}
             aria-label={`Color ${c}`}
             className="sc-btn"
             style={{
@@ -3622,10 +4517,10 @@ export default function App() {
               background: c,
               padding: 0,
               cursor: 'pointer',
-              border: color === c
+              border: (selectedEl ? selectedEl.color : color) === c
                 ? (settings.paperTheme === 'light' ? '2.5px solid #0f172a' : '2.5px solid #fff')
                 : '2px solid rgba(255,255,255,0.15)',
-              boxShadow: color === c ? `0 0 10px ${c}88` : 'none',
+              boxShadow: (selectedEl ? selectedEl.color : color) === c ? `0 0 10px ${c}88` : 'none',
             }}
           />
         ))}
@@ -3633,7 +4528,7 @@ export default function App() {
         {WIDTHS.map((w, idx) => (
           <button
             key={w}
-            onClick={() => setWidth(w)}
+            onClick={() => applyWidth(w)}
             title={`Stroke width ${w}px`}
             aria-label={`Stroke width ${w}px`}
             className="sc-tool-btn"
@@ -3710,9 +4605,9 @@ export default function App() {
             width: 6,
             height: 6,
             borderRadius: '50%',
-            background: modHeld ? '#38bdf8' : '#34d399',
+            background: altHeld ? '#fbbf24' : modHeld ? '#38bdf8' : '#34d399',
           }} />
-          <span>{modHeld ? 'Moving' : 'Phone'}</span>
+          <span>{altHeld ? 'Dragging' : modHeld ? 'Moving' : 'Phone'}</span>
         </div>
       )}
 
@@ -3807,24 +4702,56 @@ export default function App() {
           className="sc-subbar sc-pop-in"
           style={{
           display: 'flex', alignItems: 'center', gap: 6, padding: '5px 10px',
-          background: 'rgba(15,23,42,0.92)', border: '1px solid rgba(148,163,184,0.2)',
-          borderRadius: 10, backdropFilter: 'blur(12px)', fontSize: 11, color: '#cbd5e1',
+          background: 'rgba(15,23,42,0.94)', border: '1px solid rgba(148,163,184,0.22)',
+          borderRadius: 11, backdropFilter: 'blur(12px)', fontSize: 11, color: '#cbd5e1',
           boxShadow: '0 8px 20px rgba(0,0,0,0.35)',
           userSelect: 'none', whiteSpace: 'nowrap',
         }}>
+          {selectedEl && isShapeElement(selectedEl) && (
+            <>
+              <select
+                value={selectedEl.shape}
+                onChange={(e) => setSelectedShapeKind(e.target.value as ShapeKind)}
+                title="Change shape type"
+                style={{
+                  background: '#1e293b',
+                  color: '#f8fafc',
+                  border: '1px solid #334155',
+                  borderRadius: 6,
+                  padding: '3px 6px',
+                  fontSize: 11,
+                  cursor: 'pointer',
+                  outline: 'none',
+                }}
+              >
+                {(Object.keys(SHAPE_LABELS) as ShapeKind[]).map((k) => (
+                  <option key={k} value={k}>{SHAPE_LABELS[k]}</option>
+                ))}
+              </select>
+              <Divider />
+            </>
+          )}
+
           {(showShapeOptions || showConnectorOptions) && (
             <>
               <div style={{ display: 'flex', alignItems: 'center', gap: 3 }}>
-                {(['solid', 'dashed', 'dotted'] as const).map((st) => (
-                  <button
-                    key={st}
-                    onClick={() => setElementStrokeStyle(st)}
-                    title={`Border/Line: ${st}`}
-                    style={pillBtnStyle(strokeStyle === st)}
-                  >
-                    {st === 'solid' ? 'Solid' : st === 'dashed' ? 'Dashed' : 'Dotted'}
-                  </button>
-                ))}
+                {(['solid', 'dashed', 'dotted'] as const).map((st) => {
+                  const curStyle =
+                    selectedEl && (isShapeElement(selectedEl) || isConnectorElement(selectedEl))
+                      ? (selectedEl.strokeStyle ?? 'solid')
+                      : strokeStyle;
+                  return (
+                    <button
+                      key={st}
+                      onClick={() => setElementStrokeStyle(st)}
+                      title={`Border/Line: ${st}`}
+                      aria-label={`Line style ${st}`}
+                      style={{ ...pillBtnStyle(curStyle === st), padding: '3px 5px', display: 'inline-flex', alignItems: 'center' }}
+                    >
+                      <StrokeStyleIcon style={st} />
+                    </button>
+                  );
+                })}
               </div>
               <Divider />
             </>
@@ -3832,9 +4759,10 @@ export default function App() {
 
           {showShapeOptions && (
             <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-              <span style={{ color: '#94a3b8', marginRight: 2 }}>Fill</span>
-              {SHAPE_FILLS.map((f) => {
-                const active = shapeFill === f.value;
+              <span style={{ color: '#94a3b8', marginRight: 1 }}>Fill</span>
+              {activeShapeFills.map((f) => {
+                const curFill = selectedEl && isShapeElement(selectedEl) ? selectedEl.fill : shapeFill;
+                const active = curFill === f.value;
                 return (
                   <button
                     key={f.label}
@@ -3847,31 +4775,57 @@ export default function App() {
                       borderRadius: '50%',
                       padding: 0,
                       cursor: 'pointer',
-                      background: f.swatch === 'transparent' ? '#06090f' : f.swatch,
+                      background: f.swatch === 'transparent' ? (settings.paperTheme === 'light' ? '#f7f4eb' : '#06090f') : f.swatch,
                       border: active ? '2px solid #fff' : '1px solid #475569',
                       boxSizing: 'border-box',
                     }}
                   />
                 );
               })}
+              {(tool === 'rect' || (selectedEl && isShapeElement(selectedEl) && selectedEl.shape === 'rect')) && (
+                <>
+                  <Divider />
+                  <button
+                    onClick={toggleSelectedCornerRadius}
+                    title="Toggle rounded / sharp corners"
+                    style={pillBtnStyle(
+                      (selectedEl && isShapeElement(selectedEl)
+                        ? (selectedEl.cornerRadius ?? 10)
+                        : cornerRadius) > 0
+                    )}
+                  >
+                    {(selectedEl && isShapeElement(selectedEl)
+                      ? (selectedEl.cornerRadius ?? 10)
+                      : cornerRadius) > 0 ? 'Rounded' : 'Sharp'}
+                  </button>
+                </>
+              )}
             </div>
           )}
 
           {showConnectorOptions && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
               {selectedEl && isConnectorElement(selectedEl) && (
                 <>
                   <button onClick={toggleSelectedConnectorVariant} style={pillBtnStyle(selectedEl.variant === 'arrow')}>
                     {selectedEl.variant === 'arrow' ? 'Arrow' : 'Line'}
                   </button>
+                  <button onClick={toggleSelectedConnectorStartArrow} title="Toggle double-headed arrow" style={pillBtnStyle(Boolean(selectedEl.startArrow))}>
+                    ⇄ Both
+                  </button>
                   <button onClick={flipSelectedConnector} title="Flip arrow direction" style={pillBtnStyle(false)}>
-                    Flip ⇄
+                    Flip
                   </button>
                 </>
               )}
-              <button onClick={toggleSelectedConnectorRouting} style={pillBtnStyle(connRouting === 'orthogonal')}>
-                {connRouting === 'orthogonal' ? 'Elbow' : 'Straight'}
-              </button>
+              {(['straight', 'orthogonal', 'curved'] as const).map((rt) => {
+                const curRouting = selectedEl && isConnectorElement(selectedEl) ? selectedEl.routing : connRouting;
+                return (
+                  <button key={rt} onClick={() => setSelectedConnectorRouting(rt)} style={pillBtnStyle(curRouting === rt)}>
+                    {rt === 'straight' ? 'Straight' : rt === 'orthogonal' ? 'Elbow' : 'Curved'}
+                  </button>
+                );
+              })}
             </div>
           )}
 
@@ -3885,15 +4839,27 @@ export default function App() {
                 }}
                 style={pillBtnStyle(false)}
               >
-                Text (Enter)
+                Text
               </button>
             </>
           )}
 
           {selectedEl && (
-            <button onClick={deleteSelected} style={{ ...pillBtnStyle(false), color: '#fb7185', borderColor: 'rgba(251,113,133,0.4)' }}>
-              Delete
-            </button>
+            <>
+              <Divider />
+              <button onClick={duplicateSelected} title="Duplicate (Ctrl+D)" aria-label="Duplicate" style={{ ...pillBtnStyle(false), padding: '3px 6px', display: 'inline-flex', alignItems: 'center' }}>
+                <DuplicateSvg />
+              </button>
+              <button onClick={() => reorderSelected('forward')} title="Bring forward (])" aria-label="Bring forward" style={{ ...pillBtnStyle(false), padding: '3px 5px', display: 'inline-flex', alignItems: 'center' }}>
+                <BringForwardSvg />
+              </button>
+              <button onClick={() => reorderSelected('backward')} title="Send backward ([)" aria-label="Send backward" style={{ ...pillBtnStyle(false), padding: '3px 5px', display: 'inline-flex', alignItems: 'center' }}>
+                <SendBackwardSvg />
+              </button>
+              <button onClick={deleteSelected} style={{ ...pillBtnStyle(false), color: '#fb7185', borderColor: 'rgba(251,113,133,0.4)' }}>
+                Delete
+              </button>
+            </>
           )}
         </div>
       )}

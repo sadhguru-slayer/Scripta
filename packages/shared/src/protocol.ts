@@ -71,8 +71,8 @@ export type DesktopToMobileMessage =
         smoothness?: number;
       }
     >
-  /** Tells mobile the current cursor interaction mode so FAB icon can update. */
-  | WsEnvelope<'desktop.cursor', { mode: 'draw' | 'move' }>;
+  /** Tells mobile the current cursor interaction mode so FAB icon & status pill can update. */
+  | WsEnvelope<'desktop.cursor', { mode: 'draw' | 'move'; action?: 'move' | 'drag' | 'resize' }>;
 
 export type ScriptaWsMessage =
   | ServerMessage

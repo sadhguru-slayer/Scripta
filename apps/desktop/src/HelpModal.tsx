@@ -13,13 +13,17 @@ const SHORTCUTS: { keys: string; action: string }[] = [
   { keys: 'P', action: 'Pen' },
   { keys: 'H', action: 'Highlighter' },
   { keys: 'E', action: 'Eraser' },
-  { keys: 'R / O / D', action: 'Rectangle / ellipse / diamond' },
+  { keys: 'R / O / D / T', action: 'Rect / ellipse / diamond / triangle' },
   { keys: 'L / A', action: 'Line / arrow connector' },
+  { keys: 'Ctrl + D', action: 'Duplicate selected element' },
+  { keys: '[ / ]', action: 'Send backward / bring forward' },
+  { keys: 'Arrow keys', action: 'Nudge selected (Shift: larger)' },
   { keys: 'Ctrl + Z', action: 'Undo' },
   { keys: 'Ctrl + Shift + Z', action: 'Redo' },
   { keys: 'Space + drag', action: 'Pan canvas' },
   { keys: 'Ctrl + wheel', action: 'Zoom' },
-  { keys: 'Enter', action: 'Edit selected label' },
+  { keys: 'Alt + slide', action: 'Drag selected (or resize handle) via phone' },
+  { keys: 'Enter', action: 'Edit selected label (Shift+Enter newline)' },
   { keys: 'Delete', action: 'Remove selected element' },
   { keys: '? / F1', action: 'Open this help panel' },
   { keys: 'Ctrl + ,', action: 'Open settings' },
@@ -84,7 +88,8 @@ export function HelpModal({
               <strong>Phone input smoothing</strong>.
             </li>
             <li>Use <strong>Horizontal Mode</strong> on the phone for landscape writing.</li>
-            <li>Arrows snap to shape ports and stay attached when you move or resize shapes.</li>
+            <li>Arrows snap to shape ports and stay attached when you move, resize, or rotate shapes.</li>
+            <li>In <strong>Select (V)</strong> mode, hover any resize or rotation handle and slide on your phone to resize smoothly.</li>
           </ul>
         </section>
 

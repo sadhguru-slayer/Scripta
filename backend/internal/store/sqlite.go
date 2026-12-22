@@ -886,6 +886,28 @@ func (s *Store) BuildPreviewSVG(pageID string) (string, error) {
 				cx, cy := el.X+el.W/2, el.Y+el.H/2
 				fmt.Fprintf(&b, `<polygon points="%.0f,%.0f %.0f,%.0f %.0f,%.0f %.0f,%.0f" fill="%s" stroke="%s" stroke-width="%.1f" stroke-linejoin="round"/>`,
 					cx, el.Y, el.X+el.W, cy, cx, el.Y+el.H, el.X, cy, fill, color, sw)
+			case "triangle":
+				cx := el.X + el.W/2
+				fmt.Fprintf(&b, `<polygon points="%.0f,%.0f %.0f,%.0f %.0f,%.0f" fill="%s" stroke="%s" stroke-width="%.1f" stroke-linejoin="round"/>`,
+					cx, el.Y, el.X+el.W, el.Y+el.H, el.X, el.Y+el.H, fill, color, sw)
+			case "parallelogram":
+				skew := math.Min(el.W*0.22, el.H*0.35)
+				fmt.Fprintf(&b, `<polygon points="%.0f,%.0f %.0f,%.0f %.0f,%.0f %.0f,%.0f" fill="%s" stroke="%s" stroke-width="%.1f" stroke-linejoin="round"/>`,
+					el.X+skew, el.Y, el.X+el.W, el.Y, el.X+el.W-skew, el.Y+el.H, el.X, el.Y+el.H, fill, color, sw)
+			case "hexagon":
+				inset := math.Min(el.W*0.24, el.H*0.45)
+				cy := el.Y + el.H/2
+				fmt.Fprintf(&b, `<polygon points="%.0f,%.0f %.0f,%.0f %.0f,%.0f %.0f,%.0f %.0f,%.0f %.0f,%.0f" fill="%s" stroke="%s" stroke-width="%.1f" stroke-linejoin="round"/>`,
+					el.X+inset, el.Y, el.X+el.W-inset, el.Y, el.X+el.W, cy, el.X+el.W-inset, el.Y+el.H, el.X+inset, el.Y+el.H, el.X, cy, fill, color, sw)
+			case "pill":
+				r := math.Min(el.W/2, el.H/2)
+				fmt.Fprintf(&b, `<rect x="%.0f" y="%.0f" width="%.0f" height="%.0f" rx="%.0f" fill="%s" stroke="%s" stroke-width="%.1f"/>`,
+					el.X, el.Y, el.W, el.H, r, fill, color, sw)
+			case "cylinder":
+				ry := math.Min(el.H*0.16, math.Min(20, el.W*0.25))
+				rx := math.Max(1, el.W/2)
+				fmt.Fprintf(&b, `<rect x="%.0f" y="%.0f" width="%.0f" height="%.0f" fill="%s" stroke="%s" stroke-width="%.1f"/><ellipse cx="%.0f" cy="%.0f" rx="%.0f" ry="%.0f" fill="%s" stroke="%s" stroke-width="%.1f"/>`,
+					el.X, el.Y+ry, el.W, math.Max(1, el.H-ry*2), fill, color, sw, el.X+el.W/2, el.Y+ry, rx, ry, fill, color, sw)
 			default:
 				r := math.Min(8, math.Min(el.W, el.H)*0.2)
 				fmt.Fprintf(&b, `<rect x="%.0f" y="%.0f" width="%.0f" height="%.0f" rx="%.0f" fill="%s" stroke="%s" stroke-width="%.1f"/>`,

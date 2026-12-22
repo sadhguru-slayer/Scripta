@@ -6,14 +6,29 @@ export type ToolType =
   | 'rect'
   | 'ellipse'
   | 'diamond'
+  | 'triangle'
+  | 'parallelogram'
+  | 'pill'
+  | 'hexagon'
+  | 'cylinder'
   | 'line'
   | 'arrow';
 
-export type ShapeKind = 'rect' | 'ellipse' | 'diamond';
+export type ShapeKind =
+  | 'rect'
+  | 'ellipse'
+  | 'diamond'
+  | 'triangle'
+  | 'parallelogram'
+  | 'pill'
+  | 'hexagon'
+  | 'cylinder';
+
+export type ResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
 
 export type AnchorSide = 'top' | 'right' | 'bottom' | 'left' | 'center';
 
-export type ConnectorRouting = 'straight' | 'orthogonal';
+export type ConnectorRouting = 'straight' | 'orthogonal' | 'curved';
 
 export type StrokeStyle = 'solid' | 'dashed' | 'dotted';
 
@@ -57,6 +72,10 @@ export interface ShapeElement {
   y: number;
   w: number;
   h: number;
+  /** Optional rotation around the shape center in radians. */
+  rotation?: number;
+  /** Optional corner radius for rounded rects (`0` for sharp). */
+  cornerRadius?: number;
   color: string;
   strokeWidth: number;
   strokeStyle?: StrokeStyle;
@@ -76,6 +95,8 @@ export interface ConnectorElement {
   id: string;
   kind: 'connector';
   variant: 'line' | 'arrow';
+  /** When true, draws a matching arrowhead at the start endpoint too. */
+  startArrow?: boolean;
   routing: ConnectorRouting;
   start: Point2D;
   end: Point2D;
