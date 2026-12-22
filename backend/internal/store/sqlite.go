@@ -158,8 +158,28 @@ func (s *Store) Close() error {
 
 func (s *Store) migrate() error {
 	const schema = `
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  name TEXT NOT NULL DEFAULT '',
+  password_hash TEXT NOT NULL,
+  settings_json TEXT NOT NULL DEFAULT '{}',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  last_login_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  token_hash TEXT NOT NULL UNIQUE,
+  user_agent TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS notebooks (
   id TEXT PRIMARY KEY,
+  user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
   title TEXT NOT NULL,
   color TEXT NOT NULL DEFAULT '#38bdf8',
   created_at INTEGER NOT NULL,
@@ -184,8 +204,6 @@ CREATE TABLE IF NOT EXISTS elements (
   data_json TEXT NOT NULL,
   created_at INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_pages_notebook ON pages(notebook_id, sort_order);
-CREATE INDEX IF NOT EXISTS idx_elements_page ON elements(page_id, created_at);
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
@@ -196,6 +214,7 @@ CREATE INDEX IF NOT EXISTS idx_elements_page ON elements(page_id, created_at);
 		col   string
 		def   string
 	}{
+		{"notebooks", "user_id", "TEXT REFERENCES users(id) ON DELETE CASCADE"},
 		{"notebooks", "color", "TEXT NOT NULL DEFAULT '#38bdf8'"},
 		{"pages", "pinned", "INTEGER NOT NULL DEFAULT 0"},
 		{"pages", "element_count", "INTEGER NOT NULL DEFAULT 0"},
@@ -205,6 +224,30 @@ CREATE INDEX IF NOT EXISTS idx_elements_page ON elements(page_id, created_at);
 		if err := s.addColumnIfMissing(a.table, a.col, a.def); err != nil {
 			return err
 		}
+	}
+
+	const indexes = `
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email
+  ON users(email COLLATE NOCASE);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_token_hash
+  ON sessions(token_hash);
+CREATE INDEX IF NOT EXISTS idx_sessions_user_active
+  ON sessions(user_id, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires
+  ON sessions(expires_at);
+CREATE INDEX IF NOT EXISTS idx_notebooks_user_updated
+  ON notebooks(user_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pages_notebook_sort
+  ON pages(notebook_id, pinned DESC, sort_order ASC, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pages_updated_at
+  ON pages(updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_elements_page_created
+  ON elements(page_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_elements_device
+  ON elements(device_id) WHERE device_id IS NOT NULL AND device_id != '';
+`
+	if _, err := s.db.Exec(indexes); err != nil {
+		return err
 	}
 	return nil
 }
@@ -749,6 +792,428 @@ func (s *Store) ExportAll() (BackupBundle, error) {
 		}
 		for _, p := range nb.Pages {
 			detail, err := s.GetPage(p.ID)
+			if err != nil {
+				continue
+			}
+			bnb.Pages = append(bnb.Pages, BackupPage{
+				ID:           detail.ID,
+				NotebookID:   detail.NotebookID,
+				Title:        detail.Title,
+				SortOrder:    p.SortOrder,
+				BgType:       detail.BgType,
+				Pinned:       detail.Pinned,
+				Camera:       detail.Camera,
+				Elements:     detail.Elements,
+				ThumbnailSVG: detail.ThumbnailSVG,
+				UpdatedAt:    detail.UpdatedAt,
+			})
+		}
+		out.Notebooks = append(out.Notebooks, bnb)
+	}
+	return out, nil
+}
+
+func (s *Store) ListNotebooksForUser(userID string) ([]NotebookSummary, error) {
+	rows, err := s.db.Query(
+		`SELECT id, title, color, created_at, updated_at FROM notebooks WHERE user_id = ? ORDER BY updated_at DESC`,
+		userID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var list []NotebookSummary
+	byID := make(map[string]int)
+	for rows.Next() {
+		var nb NotebookSummary
+		if err := rows.Scan(&nb.ID, &nb.Title, &nb.Color, &nb.CreatedAt, &nb.UpdatedAt); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if nb.Color == "" {
+			nb.Color = "#38bdf8"
+		}
+		nb.Pages = []PageSummary{}
+		byID[nb.ID] = len(list)
+		list = append(list, nb)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+
+	if len(list) == 0 {
+		nb, err := s.CreateNotebookForUser(userID, "My Notebook", "#38bdf8")
+		if err != nil {
+			return nil, err
+		}
+		return []NotebookSummary{nb}, nil
+	}
+
+	pRows, err := s.db.Query(`
+		SELECT p.id, p.notebook_id, p.title, p.sort_order, p.bg_type, p.pinned, p.element_count, p.thumbnail_svg, p.updated_at
+		FROM pages p
+		JOIN notebooks n ON n.id = p.notebook_id
+		WHERE n.user_id = ?
+		ORDER BY p.pinned DESC, p.sort_order ASC, p.updated_at DESC
+	`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer pRows.Close()
+	for pRows.Next() {
+		var p PageSummary
+		var pinnedInt int
+		if err := pRows.Scan(&p.ID, &p.NotebookID, &p.Title, &p.SortOrder, &p.BgType, &pinnedInt, &p.ElementCount, &p.ThumbnailSVG, &p.UpdatedAt); err != nil {
+			return nil, err
+		}
+		p.Pinned = pinnedInt != 0
+		if idx, ok := byID[p.NotebookID]; ok {
+			list[idx].Pages = append(list[idx].Pages, p)
+		}
+	}
+	return list, pRows.Err()
+}
+
+func (s *Store) CreateNotebookForUser(userID, title, color string) (NotebookSummary, error) {
+	if title == "" {
+		title = "Untitled Notebook"
+	}
+	if color == "" {
+		color = "#38bdf8"
+	}
+	now := time.Now().UnixMilli()
+	nbID := newID("nb")
+	pageID := newID("pg")
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return NotebookSummary{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(
+		`INSERT INTO notebooks (id, user_id, title, color, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		nbID, userID, title, color, now, now,
+	); err != nil {
+		return NotebookSummary{}, err
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO pages (id, notebook_id, title, sort_order, bg_type, camera_json, pinned, element_count, thumbnail_svg, updated_at) VALUES (?, ?, ?, 0, 'dots', '{"x":0,"y":0,"zoom":1}', 0, 0, '', ?)`,
+		pageID, nbID, "Page 1", now,
+	); err != nil {
+		return NotebookSummary{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return NotebookSummary{}, err
+	}
+
+	return NotebookSummary{
+		ID:        nbID,
+		Title:     title,
+		Color:     color,
+		CreatedAt: now,
+		UpdatedAt: now,
+		Pages: []PageSummary{
+			{ID: pageID, NotebookID: nbID, Title: "Page 1", SortOrder: 0, BgType: "dots", ElementCount: 0, Pinned: false, UpdatedAt: now},
+		},
+	}, nil
+}
+
+func (s *Store) UpdateNotebookMetaForUser(userID, id string, title, color *string) error {
+	now := time.Now().UnixMilli()
+	setClauses := []string{"updated_at = ?"}
+	args := []any{now}
+	if title != nil && *title != "" {
+		setClauses = append(setClauses, "title = ?")
+		args = append(args, *title)
+	}
+	if color != nil && *color != "" {
+		setClauses = append(setClauses, "color = ?")
+		args = append(args, *color)
+	}
+	args = append(args, id, userID)
+
+	res, err := s.db.Exec(
+		fmt.Sprintf(`UPDATE notebooks SET %s WHERE id = ? AND user_id = ?`, strings.Join(setClauses, ", ")),
+		args...,
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) DeleteNotebookForUser(userID, id string) error {
+	res, err := s.db.Exec(`DELETE FROM notebooks WHERE id = ? AND user_id = ?`, id, userID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) CreatePageWithContentForUser(userID, notebookID, title, bgType string, camera json.RawMessage, elements []json.RawMessage, thumbnailSVG string) (PageSummary, error) {
+	var exists int
+	err := s.db.QueryRow(`SELECT 1 FROM notebooks WHERE id = ? AND user_id = ?`, notebookID, userID).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return PageSummary{}, ErrNotFound
+	}
+	if err != nil {
+		return PageSummary{}, err
+	}
+	return s.CreatePageWithContent(notebookID, title, bgType, camera, elements, thumbnailSVG)
+}
+
+func (s *Store) GetPageForUser(userID, id string) (PageDetail, error) {
+	var p PageDetail
+	var camStr string
+	var pinnedInt int
+	err := s.db.QueryRow(`
+		SELECT p.id, p.notebook_id, p.title, p.bg_type, p.pinned, p.camera_json, p.element_count, p.thumbnail_svg, p.updated_at
+		FROM pages p
+		JOIN notebooks n ON n.id = p.notebook_id
+		WHERE p.id = ? AND n.user_id = ?
+	`, id, userID).Scan(&p.ID, &p.NotebookID, &p.Title, &p.BgType, &pinnedInt, &camStr, &p.ElementCount, &p.ThumbnailSVG, &p.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return PageDetail{}, ErrNotFound
+	}
+	if err != nil {
+		return PageDetail{}, err
+	}
+	p.Pinned = pinnedInt != 0
+	p.Camera = json.RawMessage(camStr)
+	p.Elements = []json.RawMessage{}
+
+	rows, err := s.db.Query(`SELECT data_json FROM elements WHERE page_id = ? ORDER BY created_at ASC`, id)
+	if err != nil {
+		return PageDetail{}, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return PageDetail{}, err
+		}
+		p.Elements = append(p.Elements, json.RawMessage(raw))
+	}
+	p.ElementCount = len(p.Elements)
+	return p, rows.Err()
+}
+
+func (s *Store) SavePageForUser(userID, id, title, bgType string, camera json.RawMessage, elements []json.RawMessage, thumbnailSVG *string) error {
+	now := time.Now().UnixMilli()
+	if bgType == "" {
+		bgType = "dots"
+	}
+	if len(camera) == 0 {
+		camera = json.RawMessage(`{"x":0,"y":0,"zoom":1}`)
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	setClauses := []string{"bg_type = ?", "camera_json = ?", "updated_at = ?"}
+	args := []any{bgType, string(camera), now}
+	if title != "" {
+		setClauses = append(setClauses, "title = ?")
+		args = append(args, title)
+	}
+	if thumbnailSVG != nil {
+		setClauses = append(setClauses, "thumbnail_svg = ?")
+		args = append(args, *thumbnailSVG)
+	}
+	if elements != nil {
+		setClauses = append(setClauses, "element_count = ?")
+		args = append(args, len(elements))
+	}
+	args = append(args, id, userID)
+
+	res, err := tx.Exec(
+		fmt.Sprintf(`UPDATE pages SET %s WHERE id = ? AND notebook_id IN (SELECT id FROM notebooks WHERE user_id = ?)`, strings.Join(setClauses, ", ")),
+		args...,
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+
+	if elements != nil {
+		if _, err := tx.Exec(`DELETE FROM elements WHERE page_id = ?`, id); err != nil {
+			return err
+		}
+		if len(elements) > 0 {
+			stmt, err := tx.Prepare(`INSERT INTO elements (id, page_id, device_id, data_json, created_at) VALUES (?, ?, ?, ?, ?)`)
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+
+			seen := make(map[string]struct{}, len(elements))
+			for i, raw := range elements {
+				var meta struct {
+					ID        string `json:"id"`
+					DeviceID  string `json:"deviceId"`
+					CreatedAt int64  `json:"createdAt"`
+				}
+				_ = json.Unmarshal(raw, &meta)
+				if meta.ID == "" {
+					meta.ID = fmt.Sprintf("el_%d_%d", now, i)
+				}
+				if _, dup := seen[meta.ID]; dup {
+					meta.ID = fmt.Sprintf("%s_%d", meta.ID, i)
+				}
+				seen[meta.ID] = struct{}{}
+				if meta.CreatedAt == 0 {
+					meta.CreatedAt = now + int64(i)
+				}
+				if _, err := stmt.Exec(meta.ID, id, meta.DeviceID, string(raw), meta.CreatedAt); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	_, _ = tx.Exec(`UPDATE notebooks SET updated_at = ? WHERE id = (SELECT notebook_id FROM pages WHERE id = ?) AND user_id = ?`, now, id, userID)
+	return tx.Commit()
+}
+
+func (s *Store) UpdatePageMetaForUser(userID, id string, u PageMetaUpdate) error {
+	now := time.Now().UnixMilli()
+	setClauses := []string{"updated_at = ?"}
+	args := []any{now}
+	if u.Title != nil && *u.Title != "" {
+		setClauses = append(setClauses, "title = ?")
+		args = append(args, *u.Title)
+	}
+	if u.BgType != nil && *u.BgType != "" {
+		setClauses = append(setClauses, "bg_type = ?")
+		args = append(args, *u.BgType)
+	}
+	if len(u.Camera) > 0 {
+		setClauses = append(setClauses, "camera_json = ?")
+		args = append(args, string(u.Camera))
+	}
+	if u.Pinned != nil {
+		pv := 0
+		if *u.Pinned {
+			pv = 1
+		}
+		setClauses = append(setClauses, "pinned = ?")
+		args = append(args, pv)
+	}
+	if u.ThumbnailSVG != nil {
+		setClauses = append(setClauses, "thumbnail_svg = ?")
+		args = append(args, *u.ThumbnailSVG)
+	}
+	args = append(args, id, userID)
+
+	res, err := s.db.Exec(
+		fmt.Sprintf(`UPDATE pages SET %s WHERE id = ? AND notebook_id IN (SELECT id FROM notebooks WHERE user_id = ?)`, strings.Join(setClauses, ", ")),
+		args...,
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) DeletePageForUser(userID, id string) error {
+	res, err := s.db.Exec(
+		`DELETE FROM pages WHERE id = ? AND notebook_id IN (SELECT id FROM notebooks WHERE user_id = ?)`,
+		id, userID,
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) StatsForUser(userID string) (WorkspaceStats, error) {
+	var st WorkspaceStats
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM notebooks WHERE user_id = ?`, userID).Scan(&st.Notebooks)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM pages p JOIN notebooks n ON n.id = p.notebook_id WHERE n.user_id = ?`, userID).Scan(&st.Pages)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM elements e JOIN pages p ON p.id = e.page_id JOIN notebooks n ON n.id = p.notebook_id WHERE n.user_id = ?`, userID).Scan(&st.Elements)
+
+	days := make([]bool, 7)
+	now := time.Now()
+	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	sevenDaysAgoMs := todayStart.AddDate(0, 0, -6).UnixMilli()
+
+	rows, err := s.db.Query(`
+		SELECT p.updated_at
+		FROM pages p
+		JOIN notebooks n ON n.id = p.notebook_id
+		WHERE n.user_id = ? AND p.updated_at >= ?
+	`, userID, sevenDaysAgoMs)
+	if err == nil {
+		defer rows.Close()
+		todayMs := todayStart.UnixMilli()
+		for rows.Next() {
+			var ts int64
+			if err := rows.Scan(&ts); err != nil {
+				continue
+			}
+			if ts >= todayMs {
+				st.UpdatedToday++
+			}
+			dayIdx := int((ts - sevenDaysAgoMs) / (24 * 60 * 60 * 1000))
+			if dayIdx >= 0 && dayIdx < 7 {
+				days[dayIdx] = true
+			}
+		}
+	}
+	for _, active := range days {
+		if active {
+			st.ActiveDaysLast7++
+		}
+	}
+	st.DaysActive = days
+	return st, nil
+}
+
+func (s *Store) ExportAllForUser(userID string) (BackupBundle, error) {
+	nbs, err := s.ListNotebooksForUser(userID)
+	if err != nil {
+		return BackupBundle{}, err
+	}
+	out := BackupBundle{
+		Version:    1,
+		ExportedAt: time.Now().UnixMilli(),
+		Notebooks:  make([]BackupNotebook, 0, len(nbs)),
+	}
+	for _, nb := range nbs {
+		bnb := BackupNotebook{
+			ID:        nb.ID,
+			Title:     nb.Title,
+			Color:     nb.Color,
+			CreatedAt: nb.CreatedAt,
+			UpdatedAt: nb.UpdatedAt,
+			Pages:     make([]BackupPage, 0, len(nb.Pages)),
+		}
+		for _, p := range nb.Pages {
+			detail, err := s.GetPageForUser(userID, p.ID)
 			if err != nil {
 				continue
 			}

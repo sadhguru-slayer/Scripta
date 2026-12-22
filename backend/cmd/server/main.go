@@ -40,6 +40,9 @@ func main() {
 		os.Exit(1)
 	}
 	defer st.Close()
+	if pruned, err := st.PruneExpiredSessions(); err == nil && pruned > 0 {
+		log.Info("pruned expired sessions", "count", pruned)
+	}
 	if stats, err := st.Stats(); err == nil {
 		log.Info("sqlite store ready",
 			"path", absDBPath,

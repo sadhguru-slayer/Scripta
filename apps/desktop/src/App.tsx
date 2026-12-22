@@ -92,19 +92,28 @@ import { LandingPage } from './LandingPage';
 import { NotesView } from './NotesView';
 import { SettingsModal } from './SettingsModal';
 import { HelpModal } from './HelpModal';
+import { AuthModal } from './AuthModal';
 import { CommandPalette } from './CommandPalette';
 import { ToastHost, type ToastItem } from './ToastHost';
 import { assetUrl } from './assets';
 import {
   clearPageDraftLocal,
   downloadWorkspaceBackup,
+  fetchMeApi,
   fetchNotebooks,
   fetchPageApi,
+  fetchWorkspaceStats,
   generatePageThumbnailSvg,
   loadPageDraftLocal,
+  logoutApi,
   patchPageMetaApi,
   savePageDraftLocal,
   savePageFullApi,
+  UnauthorizedError,
+  updateProfileApi,
+  type AuthResponse,
+  type AuthUser,
+  type WorkspaceStats,
 } from './api';
 import {
   DEFAULT_SETTINGS,
@@ -313,6 +322,36 @@ const LIGHT_SHAPE_FILLS: { label: string; value: string | undefined; swatch: str
   { label: 'Rose',  value: 'rgba(225, 29, 72, 0.14)',  swatch: '#e11d48' },
 ];
 
+const VALID_BG_TYPES: readonly BackgroundType[] = ['dots', 'grid', 'lined', 'plain'];
+
+function mergeServerSettings(raw: Record<string, unknown> | undefined | null, base: AppSettings): AppSettings {
+  if (!raw || typeof raw !== 'object') return base;
+  const clampNum = (val: unknown, fallback: number, min: number, max: number): number => {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(Math.max(n, min), max);
+  };
+  return {
+    phoneSmoothness: raw.phoneSmoothness !== undefined
+      ? clampNum(raw.phoneSmoothness, base.phoneSmoothness, 0, 100)
+      : base.phoneSmoothness,
+    cursorGlideMs: raw.cursorGlideMs !== undefined
+      ? clampNum(raw.cursorGlideMs, base.cursorGlideMs, 0, 120)
+      : base.cursorGlideMs,
+    writingWindowRatio: raw.writingWindowRatio !== undefined
+      ? clampNum(raw.writingWindowRatio, base.writingWindowRatio, 0.2, 0.9)
+      : base.writingWindowRatio,
+    paperTheme: raw.paperTheme === 'light' ? 'light' : raw.paperTheme === 'dark' ? 'dark' : base.paperTheme,
+    defaultBgType:
+      typeof raw.defaultBgType === 'string' && (VALID_BG_TYPES as readonly string[]).includes(raw.defaultBgType)
+        ? (raw.defaultBgType as BackgroundType)
+        : base.defaultBgType,
+    snapToGuides: typeof raw.snapToGuides === 'boolean' ? raw.snapToGuides : base.snapToGuides,
+    showTutorialOnStart:
+      typeof raw.showTutorialOnStart === 'boolean' ? raw.showTutorialOnStart : base.showTutorialOnStart,
+  };
+}
+
 export default function App() {
   // ── Canvas refs ──────────────────────────────────────────────────────────
   const staticCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -413,7 +452,8 @@ export default function App() {
   const [shapeFill,      setShapeFill]      = useState<string | undefined>(SHAPE_FILLS[1].value);
   const [cornerRadius,   setCornerRadius]   = useState<number>(10);
   const [connRouting,    setConnRouting]    = useState<ConnectorRouting>('straight');
-  const [bgType,         setBgType]         = useState<BackgroundType>('dots');
+  const [settings,       setSettings]       = useState<AppSettings>(() => loadSettings());
+  const [bgType,         setBgType]         = useState<BackgroundType>(() => loadSettings().defaultBgType);
   const [selectedId,     setSelectedId]     = useState<string | null>(null);
   const [uiTick,         setUiTick]         = useState<number>(0);
   const [editingElId,    setEditingElId]    = useState<string | null>(null);
@@ -451,7 +491,14 @@ export default function App() {
   const [showQrModal,    setShowQrModal]    = useState(false);
   const [pairing,        setPairing]        = useState<PairingState | null>(null);
   const [pairError,      setPairError]      = useState<string | null>(null);
-  const [settings,       setSettings]       = useState<AppSettings>(() => loadSettings());
+  const [authUser,       setAuthUser]       = useState<AuthUser | null>(null);
+  const [authChecking,   setAuthChecking]   = useState<boolean>(true);
+  const [authModalMode,  setAuthModalMode]  = useState<'login' | 'register' | null>(null);
+  const [settingsTab,    setSettingsTab]    = useState<'appearance' | 'input' | 'account' | 'data'>('appearance');
+  const [workspaceStats, setWorkspaceStats] = useState<WorkspaceStats | null>(null);
+  const settingsSyncTimerRef = useRef<number | null>(null);
+  const authUserRef      = useRef<AuthUser | null>(null);
+  authUserRef.current    = authUser;
   const [showLanding,    setShowLanding]    = useState<boolean>(() => shouldShowLanding());
   const [showTutorial,   setShowTutorial]   = useState<boolean>(() => shouldShowTutorialFromUrl());
   const [showSettings,   setShowSettings]   = useState(false);
@@ -493,7 +540,8 @@ export default function App() {
   bgTypeRef.current         = bgType;
   editingElIdRef.current    = editingElId;
   settingsRef.current       = settings;
-  modalOpenRef.current      = showLanding || showTutorial || showSettings || showHelp || showQrModal || showPalette;
+  const authRequiredOnRoute = !authChecking && !authUser && (route === '/notes' || route === '/draw');
+  modalOpenRef.current      = showLanding || showTutorial || showSettings || showHelp || showQrModal || showPalette || Boolean(authModalMode) || authRequiredOnRoute;
 
   // ── Helpers ──────────────────────────────────────────────────────────────
 
@@ -509,16 +557,74 @@ export default function App() {
     setUiTick((t) => t + 1);
   }, []);
 
+  const syncSettingsToServer = useCallback((next: AppSettings) => {
+    if (!authUserRef.current) return;
+    if (settingsSyncTimerRef.current !== null) {
+      window.clearTimeout(settingsSyncTimerRef.current);
+    }
+    settingsSyncTimerRef.current = window.setTimeout(() => {
+      settingsSyncTimerRef.current = null;
+      if (!authUserRef.current) return;
+      void updateProfileApi({ settings: next }).catch((err) => {
+        if (err instanceof UnauthorizedError) {
+          setAuthUser(null);
+        }
+      });
+    }, 500);
+  }, []);
+
   const updateSettings = useCallback((next: AppSettings) => {
     setSettings(next);
     saveSettings(next);
-  }, []);
+    syncSettingsToServer(next);
+  }, [syncSettingsToServer]);
 
   const resetSettings = useCallback(() => {
     const next = { ...DEFAULT_SETTINGS };
     setSettings(next);
     saveSettings(next);
+    syncSettingsToServer(next);
+  }, [syncSettingsToServer]);
+
+  // Restore authenticated session on mount
+  useEffect(() => {
+    let cancelled = false;
+    void fetchMeApi()
+      .then((res: AuthResponse) => {
+        if (cancelled) return;
+        setAuthUser(res.user);
+        setSettings((prev) => {
+          const merged = mergeServerSettings(res.settings, prev);
+          saveSettings(merged);
+          return merged;
+        });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setAuthUser(null);
+      })
+      .finally(() => {
+        if (!cancelled) setAuthChecking(false);
+      });
+    return () => {
+      cancelled = true;
+      if (settingsSyncTimerRef.current !== null) {
+        window.clearTimeout(settingsSyncTimerRef.current);
+      }
+    };
   }, []);
+
+  // Fetch workspace stats when Settings opens so Data tab stays current
+  useEffect(() => {
+    if (!showSettings || !authUser) return;
+    let cancelled = false;
+    void fetchWorkspaceStats()
+      .then((st) => {
+        if (!cancelled) setWorkspaceStats(st);
+      })
+      .catch(() => { /* ignore */ });
+    return () => { cancelled = true; };
+  }, [showSettings, authUser]);
 
   const dismissToast = useCallback((id: string) => {
     const t = toastTimerMapRef.current.get(id);
@@ -1499,7 +1605,7 @@ export default function App() {
 
   // Load page from SQLite when entering /draw (with strict loadedPageIdRef & smart auto-fit)
   useEffect(() => {
-    if (route !== '/draw') return;
+    if (route !== '/draw' || authChecking || !authUser) return;
     let cancelled = false;
     loadedPageIdRef.current = null;
     elementsDirtyRef.current = false;
@@ -1516,7 +1622,10 @@ export default function App() {
       elementsRef.current = els;
       setActivePageTitle(title || 'Untitled');
       setPageTitleDraft(title || 'Untitled');
-      const nextBg = bg === 'dots' || bg === 'grid' || bg === 'lined' || bg === 'plain' ? bg : 'dots';
+      const nextBg =
+        bg === 'dots' || bg === 'grid' || bg === 'lined' || bg === 'plain'
+          ? bg
+          : settingsRef.current.defaultBgType;
       bgTypeRef.current = nextBg;
       setBgType(nextBg);
 
@@ -1624,7 +1733,7 @@ export default function App() {
         if (draft) {
           elementsRef.current = draft.elements;
           cameraRef.current = draft.camera || { x: 0, y: 0, zoom: 1 };
-          bgTypeRef.current = draft.bgType || 'dots';
+          bgTypeRef.current = draft.bgType || settingsRef.current.defaultBgType;
           setBgType(bgTypeRef.current);
           scheduleRender({ static: true, active: true });
         }
@@ -1634,7 +1743,7 @@ export default function App() {
     };
     void load();
     return () => { cancelled = true; };
-  }, [route, activePageId, scheduleRender, syncHistoryFlags, selectElement, updateOffscreenFlag, pushToast, scheduleSave]);
+  }, [route, activePageId, authChecking, authUser, scheduleRender, syncHistoryFlags, selectElement, updateOffscreenFlag, pushToast, scheduleSave]);
 
   const undo = useCallback(() => {
     if (!historyRef.current.undo(elementsRef.current)) return;
@@ -2906,7 +3015,7 @@ export default function App() {
               const idx = elementsRef.current.findIndex((el) => el.id === rDrag.elementId);
               if (idx !== -1) {
                 let moved = translateElement(rDrag.orig, rDrag.dx, rDrag.dy);
-                if (isShapeElement(moved) && !modHeldRef.current) {
+                if (isShapeElement(moved) && settingsRef.current.snapToGuides && !modHeldRef.current) {
                   const snap = computeSnapGuides(
                     moved.bounds,
                     elementsRef.current,
@@ -3488,12 +3597,62 @@ export default function App() {
     setShowTutorial(true);
   }, []);
 
-  const openSettings = useCallback(() => {
+  const openSettings = useCallback((tab?: 'appearance' | 'input' | 'account' | 'data') => {
     setShowHelp(false);
     setShowTutorial(false);
     setShowLanding(false);
+    if (typeof tab === 'string') setSettingsTab(tab);
+    else setSettingsTab('appearance');
     setShowSettings(true);
   }, []);
+
+  const handleAuthSuccess = useCallback((res: AuthResponse) => {
+    setAuthUser(res.user);
+    setAuthModalMode(null);
+    setSettings((prev) => {
+      const merged = mergeServerSettings(res.settings, prev);
+      saveSettings(merged);
+      return merged;
+    });
+    pushToast({ message: `Signed in as ${res.user.name || res.user.email}`, tone: 'success' }, 3000);
+    if (route === '/') {
+      try {
+        window.localStorage.setItem(LANDING_KEY, 'seen');
+      } catch { /* ignore */ }
+      navigateTo('/notes');
+    }
+  }, [route, navigateTo, pushToast]);
+
+  const handleSignOut = useCallback(() => {
+    flushSave(false);
+    if (settingsSyncTimerRef.current !== null) {
+      window.clearTimeout(settingsSyncTimerRef.current);
+      settingsSyncTimerRef.current = null;
+    }
+    void logoutApi().catch(() => { /* ignore */ });
+    setAuthUser(null);
+    setAuthModalMode(null);
+    setWorkspaceStats(null);
+    setShowSettings(false);
+    setShowMoreMenu(false);
+    setShowPalette(false);
+    loadedPageIdRef.current = null;
+    elementsDirtyRef.current = false;
+    metaDirtyRef.current = false;
+    elementsRef.current = [];
+    historyRef.current = new CommandHistory();
+    syncHistoryFlags();
+    selectElement(null);
+    setActivePageId(null);
+    activePageIdRef.current = null;
+    setActivePageTitle('Untitled');
+    setPageTitleDraft('Untitled');
+    bgTypeRef.current = settingsRef.current.defaultBgType;
+    setBgType(bgTypeRef.current);
+    scheduleRender({ static: true, active: true });
+    navigateTo('/');
+    pushToast({ message: 'Signed out', tone: 'info' }, 2600);
+  }, [flushSave, syncHistoryFlags, selectElement, scheduleRender, navigateTo, pushToast]);
 
   const openHelp = useCallback(() => {
     setShowHelp(true);
@@ -3522,6 +3681,7 @@ export default function App() {
       if (showPalette) { setShowPalette(false); return; }
       if (showMoreMenu) { setShowMoreMenu(false); return; }
       if (showDevicesMenu) { setShowDevicesMenu(false); return; }
+      if (authModalMode) { setAuthModalMode(null); return; }
       if (showSettings) { setShowSettings(false); return; }
       if (showHelp) { setShowHelp(false); return; }
       if (showQrModal) { setShowQrModal(false); return; }
@@ -3529,7 +3689,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [showTutorial, showPalette, showMoreMenu, showDevicesMenu, showSettings, showHelp, showQrModal, showLanding, dismissLanding]);
+  }, [showTutorial, showPalette, showMoreMenu, showDevicesMenu, authModalMode, showSettings, showHelp, showQrModal, showLanding, dismissLanding]);
 
   // ── Wheel (pan + zoom) ───────────────────────────────────────────────────
   const onWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
@@ -3812,7 +3972,7 @@ export default function App() {
           const idx = elementsRef.current.findIndex((el) => el.id === drag.elementId);
           if (idx !== -1) {
             let moved = translateElement(orig, dx, dy);
-            if (isShapeElement(moved) && !modHeldRef.current) {
+            if (isShapeElement(moved) && settingsRef.current.snapToGuides && !modHeldRef.current) {
               const snap = computeSnapGuides(
                 moved.bounds,
                 elementsRef.current,
@@ -4447,6 +4607,53 @@ export default function App() {
             }}
           />
           <div style={{ height: 1, background: 'rgba(148,163,184,0.14)', margin: '4px 2px' }} />
+          {authUser ? (
+            <>
+              <MenuRow
+                icon={
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" />
+                    <circle cx="12" cy="7" r="4" />
+                  </svg>
+                }
+                label={authUser.name || authUser.email}
+                onClick={() => {
+                  setShowMoreMenu(false);
+                  openSettings('account');
+                }}
+              />
+              <MenuRow
+                icon={
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+                    <polyline points="16 17 21 12 16 7" />
+                    <line x1="21" y1="12" x2="9" y2="12" />
+                  </svg>
+                }
+                label="Sign out"
+                onClick={() => {
+                  setShowMoreMenu(false);
+                  handleSignOut();
+                }}
+              />
+            </>
+          ) : (
+            <MenuRow
+              icon={
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4" />
+                  <polyline points="10 17 15 12 10 7" />
+                  <line x1="15" y1="12" x2="3" y2="12" />
+                </svg>
+              }
+              label="Sign in"
+              onClick={() => {
+                setShowMoreMenu(false);
+                setAuthModalMode('login');
+              }}
+            />
+          )}
+          <div style={{ height: 1, background: 'rgba(148,163,184,0.14)', margin: '4px 2px' }} />
           <MenuRow
             icon={<ClearSvg />}
             label="Clear Board (Undoable)"
@@ -4934,7 +5141,7 @@ export default function App() {
         </button>
         <Divider />
         <button
-          onClick={openSettings}
+          onClick={() => openSettings('appearance')}
           title="Settings (Ctrl+,)"
           aria-label="Settings"
           className="sc-tool-btn"
@@ -5025,7 +5232,7 @@ export default function App() {
       )}
 
       {/* ── Notes Browser Route (/notes) ── */}
-      {route === '/notes' && !showLanding && (
+      {route === '/notes' && !showLanding && authUser && (
         <div style={{ position: 'fixed', inset: 0, zIndex: 70, overflowY: 'auto' }}>
           <NotesView
             onOpenPage={(pageId) => navigateTo('/draw', pageId)}
@@ -5037,6 +5244,9 @@ export default function App() {
             phoneConnected={phoneConnected}
             onOpenPalette={() => setShowPalette(true)}
             onToast={pushToast}
+            authUser={authUser}
+            onOpenAccount={() => openSettings('account')}
+            onSignOut={handleSignOut}
           />
         </div>
       )}
@@ -5070,6 +5280,8 @@ export default function App() {
           onTour={() => dismissLanding('tour')}
           onConnect={() => dismissLanding('connect')}
           onSkip={() => dismissLanding('skip')}
+          authUser={authUser}
+          onOpenAuth={(mode) => setAuthModalMode(mode)}
         />
       )}
 
@@ -5081,6 +5293,31 @@ export default function App() {
           onChange={updateSettings}
           onReset={resetSettings}
           onClose={() => setShowSettings(false)}
+          initialTab={settingsTab}
+          authUser={authUser}
+          onUserChange={setAuthUser}
+          onSignOut={handleSignOut}
+          onOpenAuth={(mode) => {
+            setShowSettings(false);
+            setAuthModalMode(mode);
+          }}
+          onExportBackup={() => {
+            void downloadWorkspaceBackup()
+              .then(() => pushToast({ message: 'Backup JSON downloaded', tone: 'success' }))
+              .catch(() => pushToast({ message: 'Backup failed', tone: 'danger' }));
+          }}
+          onOpenHelp={openHelp}
+          onStartTour={openTutorial}
+          workspaceStats={workspaceStats}
+        />
+      )}
+
+      {(authModalMode !== null || authRequiredOnRoute) && (
+        <AuthModal
+          mode={authModalMode ?? 'login'}
+          dismissible={!authRequiredOnRoute}
+          onSuccess={handleAuthSuccess}
+          onClose={() => setAuthModalMode(null)}
         />
       )}
 
@@ -5090,7 +5327,7 @@ export default function App() {
           onStartTour={openTutorial}
           onConnect={openConnect}
           onOpenWelcome={openWelcome}
-          onOpenSettings={openSettings}
+          onOpenSettings={() => openSettings('appearance')}
         />
       )}
     </div>

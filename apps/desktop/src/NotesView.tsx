@@ -31,6 +31,9 @@ interface NotesViewProps {
   phoneConnected?: boolean;
   onOpenPalette?: () => void;
   onToast?: (toast: Omit<ToastItem, 'id'>, durationMs?: number) => string;
+  authUser?: { name: string; email: string } | null;
+  onOpenAccount?: () => void;
+  onSignOut?: () => void;
 }
 
 function formatRelativeTime(ts: number): string {
@@ -52,6 +55,8 @@ export function NotesView({
   phoneConnected = false,
   onOpenPalette,
   onToast,
+  authUser,
+  onOpenAccount,
 }: NotesViewProps) {
   const [notebooks, setNotebooks] = useState<NotebookSummary[]>([]);
   const [stats, setStats] = useState<WorkspaceStats | null>(null);
@@ -335,6 +340,23 @@ export function NotesView({
                 + Notebook
               </button>
             </form>
+
+            {authUser && (
+              <button
+                type="button"
+                onClick={onOpenAccount}
+                className="sc-user-chip"
+                title={`${authUser.name} (${authUser.email}) — Account & Settings`}
+                aria-label="Open account settings"
+              >
+                <span className="sc-user-avatar">
+                  {(authUser.name || authUser.email || '?').trim().charAt(0).toUpperCase()}
+                </span>
+                <span style={{ maxWidth: 110, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {authUser.name || authUser.email.split('@')[0]}
+                </span>
+              </button>
+            )}
           </div>
         </div>
       </header>

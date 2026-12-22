@@ -5,6 +5,141 @@ import {
   type BoardElement,
   type Camera,
 } from '@scripta/shared';
+import type { AppSettings } from './settings';
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  name: string;
+  createdAt: number;
+  lastLoginAt: number;
+}
+
+export interface SessionInfo {
+  id: string;
+  userAgent: string;
+  createdAt: number;
+  lastSeenAt: number;
+  expiresAt: number;
+  current: boolean;
+}
+
+export interface AuthResponse {
+  user: AuthUser;
+  settings: Record<string, unknown>;
+}
+
+export class UnauthorizedError extends Error {
+  constructor(message = 'Authentication required') {
+    super(message);
+    this.name = 'UnauthorizedError';
+  }
+}
+
+async function readErrorMessage(res: Response, fallback: string): Promise<string> {
+  try {
+    const data = (await res.json()) as { error?: string; message?: string };
+    if (typeof data?.error === 'string' && data.error.trim()) return data.error;
+    if (typeof data?.message === 'string' && data.message.trim()) return data.message;
+  } catch {
+    // Non-JSON error body
+  }
+  return `${fallback} (${res.status})`;
+}
+
+async function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
+  const res = await fetch(input, {
+    ...init,
+    credentials: 'same-origin',
+  });
+  if (res.status === 401) {
+    throw new UnauthorizedError(await readErrorMessage(res, 'Unauthorized'));
+  }
+  return res;
+}
+
+export async function fetchMeApi(): Promise<AuthResponse> {
+  const res = await apiFetch('/api/auth/me');
+  if (!res.ok) throw new Error(await readErrorMessage(res, 'Failed to check session'));
+  return (await res.json()) as AuthResponse;
+}
+
+export async function registerApi(payload: {
+  email: string;
+  name: string;
+  password: string;
+  settings?: Partial<AppSettings>;
+}): Promise<AuthResponse> {
+  const res = await apiFetch('/api/auth/register', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await readErrorMessage(res, 'Registration failed'));
+  return (await res.json()) as AuthResponse;
+}
+
+export async function loginApi(payload: {
+  email: string;
+  password: string;
+}): Promise<AuthResponse> {
+  const res = await apiFetch('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await readErrorMessage(res, 'Sign in failed'));
+  return (await res.json()) as AuthResponse;
+}
+
+export async function logoutApi(): Promise<void> {
+  const res = await apiFetch('/api/auth/logout', { method: 'POST' });
+  if (!res.ok) throw new Error(await readErrorMessage(res, 'Sign out failed'));
+}
+
+export async function logoutOthersApi(): Promise<void> {
+  const res = await apiFetch('/api/auth/logout-others', { method: 'POST' });
+  if (!res.ok) throw new Error(await readErrorMessage(res, 'Failed to sign out other devices'));
+}
+
+export async function updateProfileApi(payload: {
+  name?: string;
+  settings?: Partial<AppSettings>;
+}): Promise<AuthResponse> {
+  const res = await apiFetch('/api/auth/profile', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await readErrorMessage(res, 'Failed to update profile'));
+  return (await res.json()) as AuthResponse;
+}
+
+export async function changePasswordApi(payload: {
+  currentPassword: string;
+  newPassword: string;
+}): Promise<void> {
+  const res = await apiFetch('/api/auth/password', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await readErrorMessage(res, 'Failed to change password'));
+}
+
+export async function fetchSessionsApi(): Promise<SessionInfo[]> {
+  const res = await apiFetch('/api/auth/sessions');
+  if (!res.ok) throw new Error(await readErrorMessage(res, 'Failed to load sessions'));
+  const data = (await res.json()) as { sessions?: SessionInfo[] };
+  return Array.isArray(data.sessions) ? data.sessions : [];
+}
+
+export async function revokeSessionApi(sessionId: string): Promise<void> {
+  const res = await apiFetch(`/api/auth/sessions/${encodeURIComponent(sessionId)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) throw new Error(await readErrorMessage(res, 'Failed to revoke session'));
+}
 
 export interface PageSummary {
   id: string;
@@ -50,7 +185,7 @@ export interface WorkspaceStats {
 }
 
 export async function fetchNotebooks(): Promise<NotebookSummary[]> {
-  const res = await fetch('/api/notebooks');
+  const res = await apiFetch('/api/notebooks');
   if (!res.ok) throw new Error(`Failed to load notebooks (${res.status})`);
   const data = await res.json();
   return (data.notebooks || []) as NotebookSummary[];
@@ -58,16 +193,17 @@ export async function fetchNotebooks(): Promise<NotebookSummary[]> {
 
 export async function fetchWorkspaceStats(): Promise<WorkspaceStats | null> {
   try {
-    const res = await fetch('/api/workspace/stats');
+    const res = await apiFetch('/api/workspace/stats');
     if (!res.ok) return null;
     return (await res.json()) as WorkspaceStats;
-  } catch {
+  } catch (err) {
+    if (err instanceof UnauthorizedError) throw err;
     return null;
   }
 }
 
 export async function createNotebookApi(title: string, color?: string): Promise<NotebookSummary> {
-  const res = await fetch('/api/notebooks', {
+  const res = await apiFetch('/api/notebooks', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ title, color }),
@@ -80,7 +216,7 @@ export async function updateNotebookApi(
   id: string,
   patch: { title?: string; color?: string },
 ): Promise<void> {
-  const res = await fetch(`/api/notebooks/${encodeURIComponent(id)}`, {
+  const res = await apiFetch(`/api/notebooks/${encodeURIComponent(id)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(patch),
@@ -89,7 +225,7 @@ export async function updateNotebookApi(
 }
 
 export async function deleteNotebookApi(id: string): Promise<void> {
-  const res = await fetch(`/api/notebooks/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  const res = await apiFetch(`/api/notebooks/${encodeURIComponent(id)}`, { method: 'DELETE' });
   if (!res.ok) throw new Error(`Failed to delete notebook (${res.status})`);
 }
 
@@ -103,7 +239,7 @@ export async function createPageApi(
     thumbnailSvg?: string;
   },
 ): Promise<PageSummary> {
-  const res = await fetch(`/api/notebooks/${encodeURIComponent(notebookId)}/pages`, {
+  const res = await apiFetch(`/api/notebooks/${encodeURIComponent(notebookId)}/pages`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(opts || {}),
@@ -113,7 +249,7 @@ export async function createPageApi(
 }
 
 export async function fetchPageApi(pageId: string): Promise<PageDetail> {
-  const res = await fetch(`/api/pages/${encodeURIComponent(pageId)}`);
+  const res = await apiFetch(`/api/pages/${encodeURIComponent(pageId)}`);
   if (!res.ok) throw new Error(`Failed to load page (${res.status})`);
   return (await res.json()) as PageDetail;
 }
@@ -129,7 +265,7 @@ export async function savePageFullApi(
   },
   keepalive = false,
 ): Promise<void> {
-  const res = await fetch(`/api/pages/${encodeURIComponent(pageId)}`, {
+  const res = await apiFetch(`/api/pages/${encodeURIComponent(pageId)}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -149,7 +285,7 @@ export async function patchPageMetaApi(
   },
   keepalive = false,
 ): Promise<void> {
-  const res = await fetch(`/api/pages/${encodeURIComponent(pageId)}`, {
+  const res = await apiFetch(`/api/pages/${encodeURIComponent(pageId)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(patch),
@@ -159,12 +295,12 @@ export async function patchPageMetaApi(
 }
 
 export async function deletePageApi(pageId: string): Promise<void> {
-  const res = await fetch(`/api/pages/${encodeURIComponent(pageId)}`, { method: 'DELETE' });
+  const res = await apiFetch(`/api/pages/${encodeURIComponent(pageId)}`, { method: 'DELETE' });
   if (!res.ok) throw new Error(`Delete failed (${res.status})`);
 }
 
 export async function downloadWorkspaceBackup(): Promise<void> {
-  const res = await fetch('/api/backup');
+  const res = await apiFetch('/api/backup');
   if (!res.ok) throw new Error(`Backup failed (${res.status})`);
   const blob = await res.blob();
   const url = URL.createObjectURL(blob);
